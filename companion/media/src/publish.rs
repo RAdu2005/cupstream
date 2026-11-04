@@ -112,10 +112,7 @@ impl Publisher {
             .name("video-tee")
             .property("allow-not-linked", true)
             .build()?;
-        let copy = encoder_info
-            .copy_description()
-            .map(|d| gst::parse::bin_from_description(d, true))
-            .transpose()?;
+        let copy = encoder_info.copy_description().map(copy_bin).transpose()?;
         let frames = if cfg!(windows) {
             None
         } else {
@@ -544,6 +541,26 @@ pub(crate) fn fit_size(
     true
 }
 
+/// The copy after the capture (see `Candidate::copy_description`), held to
+/// the size of what comes in. Left to negotiate, vapostproc scales to what
+/// the converter after it prefers, the encoded size at the start, and the
+/// converter then only passes frames on: the encoded size could not change
+/// while live, and a larger size would be scaled up from the smaller one.
+fn copy_bin(desc: &str) -> anyhow::Result<gst::Bin> {
+    let bin = gst::parse::bin_from_description(desc, true)?;
+    if let (Some(size), Some(input)) = (bin.by_name("size"), bin.static_pad("sink")) {
+        input.add_probe(gst::PadProbeType::EVENT_DOWNSTREAM, move |_, info| {
+            if let Some(gst::PadProbeData::Event(ev)) = &info.data
+                && let gst::EventView::Caps(c) = ev.view()
+            {
+                fit_size(&size, c.caps(), None);
+            }
+            gst::PadProbeReturn::Ok
+        });
+    }
+    Ok(bin)
+}
+
 /// Fixes the encoded size from the first frame's: the capsfilter `size`
 /// after the converter gets the size [`output_size`] computes, before the
 /// converter negotiates. Later, when a captured window is resized, its
@@ -605,10 +622,10 @@ mod tests {
         assert_eq!(output_size(1, 1, None), (2, 2));
     }
 
-    /// A source of the given size through the capture tail, the converter
-    /// and the encoder, as the publisher links them, encoded at each height
-    /// in turn, changed while encoding as `set_video` does: the encoded
-    /// sizes, or the error.
+    /// A source of the given size through the capture tail, the copy
+    /// (when the encoder has one), the tee, the converter and the encoder,
+    /// as the publisher links them, encoded at each height in turn, changed
+    /// while encoding as `set_video` does: the encoded sizes, or the error.
     fn encode(
         cand: &'static Candidate,
         (src_width, src_height): (u32, u32),
@@ -624,6 +641,11 @@ mod tests {
             ),
             true,
         )?;
+        let copy = cand.copy_description().map(copy_bin).transpose()?;
+        let tee = gst::ElementFactory::make("tee")
+            .property("allow-not-linked", true)
+            .build()?;
+        let queue = gst::ElementFactory::make("queue").build()?;
         let upload = gst::parse::bin_from_description(&cand.upload_description(heights[0]), true)?;
         let enc = cand.make(&encoder::Settings {
             bitrate_kbps: 2000,
@@ -635,22 +657,25 @@ mod tests {
             .build()?;
         let parse = gst::ElementFactory::make("h264parse").build()?;
         let sink = gst::ElementFactory::make("appsink").build()?;
-        pipeline.add_many([
-            src.upcast_ref(),
-            upload.upcast_ref(),
-            &enc,
-            &caps,
-            &parse,
-            &sink,
-        ])?;
-        gst::Element::link_many([
-            src.upcast_ref(),
-            upload.upcast_ref(),
-            &enc,
-            &caps,
-            &parse,
-            &sink,
-        ])?;
+        let chain = [
+            tee.clone(),
+            queue,
+            upload.clone().upcast(),
+            enc,
+            caps,
+            parse,
+            sink.clone(),
+        ];
+        pipeline.add(&src)?;
+        pipeline.add_many(&chain)?;
+        match &copy {
+            Some(c) => {
+                pipeline.add(c)?;
+                gst::Element::link_many([src.upcast_ref(), c.upcast_ref(), &tee])?;
+            }
+            None => src.link(&tee)?,
+        }
+        gst::Element::link_many(&chain)?;
         let input = upload.static_pad("sink").unwrap();
         let size = upload.by_name("size").unwrap();
         lock_size(&input, size.clone(), heights[0]);
@@ -732,8 +757,10 @@ mod tests {
     }
 
     /// Changing the quality while live: the converter scales to the new
-    /// size and the encoder follows, down and back up. From a source that
-    /// is encoded at its own size first, so the scaler starts unused.
+    /// size and the encoder follows. Twice: from the source's own size,
+    /// where a scaler may start out passing frames through, down and back
+    /// up; and from a scaled-down start up to a larger size, which only
+    /// works if the copy before the tee kept the source's size.
     #[test]
     fn size_changes_while_encoding() {
         crate::init().unwrap();
@@ -744,8 +771,11 @@ mod tests {
             };
             tried += 1;
             let got = encode(cand, (1920, 1080), &[None, Some(720), None])
-                .unwrap_or_else(|e| panic!("{name}: {e:#}"));
+                .unwrap_or_else(|e| panic!("{name} from the source's size: {e:#}"));
             assert_eq!(got, [(1920, 1080), (1280, 720), (1920, 1080)], "{name}");
+            let got = encode(cand, (2560, 1600), &[Some(720), Some(1440)])
+                .unwrap_or_else(|e| panic!("{name} from 720p: {e:#}"));
+            assert_eq!(got, [(1152, 720), (2304, 1440)], "{name}");
         }
         assert!(tried > 0, "no H.264 encoder to test with");
     }
