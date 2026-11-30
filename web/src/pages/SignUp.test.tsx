@@ -51,7 +51,7 @@ test('a new user chooses a free handle and continues where they were going', asy
   fireEvent.change(screen.getByRole('textbox', { name: 'Display name' }), { target: { value: 'Ana P.' } });
   await waitFor(() => expect(screen.getByRole('button', { name: 'Create account' })).toBeEnabled());
   fireEvent.click(screen.getByRole('button', { name: 'Create account' }));
-  await waitFor(() => expect(router.state.location.pathname).toBe('/friends'));
+  await waitFor(() => expect(router.state.location.pathname + router.state.location.search).toBe('/?friends'));
 });
 
 test('an expired sign-up sends the user back to sign in', async () => {

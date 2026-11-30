@@ -3,6 +3,7 @@ import { Link, Outlet, useNavigate } from 'react-router';
 import { useIsAdmin } from '@/api/admin';
 import { useLogout, useMe } from '@/api/auth';
 import { useFriends } from '@/api/friends';
+import { FriendsPanel, useFriendsPanel } from './FriendsPanel';
 import { GoLiveButton } from './GoLiveButton';
 import { Notifications } from './Notifications';
 import { StreamGraceBanner } from './discord/StreamGraceBanner';
@@ -56,7 +57,8 @@ function UserMenu() {
         <span className="font-semibold">{user.displayName}</span>
         <span className="hidden text-muted sm:inline">@{user.handle}</span>
       </span>
-      <FriendsLink />
+      <FriendsButton />
+      <FriendsPanel />
       <Notifications userId={user.id} />
       {admin && (
         <Link to="/admin" aria-label="Admin" title="Admin" className="rounded-md p-2 text-muted hover:bg-raised hover:text-fg">
@@ -80,19 +82,26 @@ function UserMenu() {
   );
 }
 
-/** The friends page, with the number of requests waiting for an answer. */
-function FriendsLink() {
+/** Opens the friends panel; shows the number of requests waiting for an answer. */
+function FriendsButton() {
   const friends = useFriends();
+  const panel = useFriendsPanel();
   const waiting = friends.data?.incoming.length ?? 0;
   const label = waiting > 0 ? `Friends, ${waiting} new ${waiting === 1 ? 'request' : 'requests'}` : 'Friends';
   return (
-    <Link to="/friends" aria-label={label} title={label} className="relative rounded-md p-2 text-muted hover:bg-raised hover:text-fg">
+    <button
+      aria-label={label}
+      title={label}
+      aria-expanded={panel.open}
+      onClick={panel.toggle}
+      className={`relative rounded-md p-2 hover:bg-raised hover:text-fg ${panel.open ? 'bg-raised text-fg' : 'text-muted'}`}
+    >
       <Users className="size-4" aria-hidden />
       {waiting > 0 && (
         <span className="absolute -top-0.5 -right-0.5 flex h-4 min-w-4 items-center justify-center rounded-full bg-accent-strong px-1 text-[10px] font-bold text-white">
           {waiting > 9 ? '9+' : waiting}
         </span>
       )}
-    </Link>
+    </button>
   );
 }

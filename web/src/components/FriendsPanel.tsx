@@ -1,8 +1,7 @@
-import { Search } from 'lucide-react';
-import { useState, type FormEvent, type ReactNode } from 'react';
-import { Link, Navigate } from 'react-router';
+import { Search, X } from 'lucide-react';
+import { useEffect, useId, useState, type FormEvent, type ReactNode } from 'react';
+import { Link, useLocation, useNavigate } from 'react-router';
 import { useAccount } from '@/api/account';
-import { useMe } from '@/api/auth';
 import { ApiError } from '@/api/client';
 import {
   useAcceptRequest,
@@ -20,34 +19,101 @@ import {
 } from '@/api/friends';
 import type { LiveFriend, User, UserRelation } from '@/api/types.gen';
 import { AllowInRoomButton } from '@/components/AllowFriends';
-import { Button, Card, Input } from '@/components/ui';
+import { Button, Input } from '@/components/ui';
 
-export function Friends() {
-  const me = useMe();
-  if (me.isPending) return null;
-  if (!me.data) return <Navigate to="/login?next=/friends" replace />;
+/** The search parameter that opens the friends panel over the current page. */
+const PARAM = 'friends';
+
+/** Whether the friends panel is open, and how to open or close it. */
+export function useFriendsPanel() {
+  const location = useLocation();
+  const navigate = useNavigate();
+  const params = new URLSearchParams(location.search);
+  const open = params.has(PARAM);
+  const set = (next: boolean) => {
+    if (next) params.set(PARAM, '');
+    else params.delete(PARAM);
+    // `?friends` rather than `?friends=`.
+    const search = params.toString().replace(/=(?=&|$)/g, '');
+    navigate({ pathname: location.pathname, search: search && `?${search}`, hash: location.hash });
+  };
+  return { open, show: () => set(true), hide: () => set(false), toggle: () => set(!open) };
+}
+
+/**
+ * Friends, requests and suggestions in a panel that slides in from the right
+ * over whatever page is open. It is open while the URL has `?friends`, so
+ * links can open it and Back closes it.
+ */
+export function FriendsPanel() {
+  const { open, hide } = useFriendsPanel();
+  const id = useId();
+  // The contents stay rendered while the panel slides out, and are dropped once
+  // it is gone, so a closed panel does not keep fetching.
+  const [present, setPresent] = useState(open);
+  if (open && !present) setPresent(true);
+
+  useEffect(() => {
+    if (!open) return;
+    const onKey = (e: KeyboardEvent) => e.key === 'Escape' && hide();
+    window.addEventListener('keydown', onKey);
+    const overflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+    return () => {
+      window.removeEventListener('keydown', onKey);
+      document.body.style.overflow = overflow;
+    };
+  });
 
   return (
-    <div className="mx-auto w-full max-w-3xl space-y-6 p-4 sm:p-8">
-      <h1 className="text-2xl font-bold">Friends</h1>
-      <AddFriend />
-      <Requests />
-      <FriendList />
-      <Suggestions />
-      <Blocked />
-    </div>
+    <>
+      <div
+        aria-hidden
+        onClick={hide}
+        className={`fixed inset-0 z-40 bg-black/50 transition-opacity duration-200 ${open ? 'opacity-100' : 'pointer-events-none opacity-0'}`}
+      />
+      <aside
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby={id}
+        aria-hidden={!open}
+        inert={!open}
+        onTransitionEnd={(e) => e.target === e.currentTarget && !open && setPresent(false)}
+        className={`fixed inset-y-0 right-0 z-40 flex w-full flex-col border-l border-line bg-surface shadow-2xl transition-transform duration-200 ease-out sm:w-[28rem] ${open ? 'translate-x-0' : 'translate-x-full'}`}
+      >
+        {present && (
+          <>
+            <div className="flex h-14 shrink-0 items-center justify-between border-b border-line px-4">
+              <h2 id={id} className="text-lg font-bold">
+                Friends
+              </h2>
+              <button aria-label="Close friends" className="rounded-md p-2 text-muted hover:bg-raised hover:text-fg" onClick={hide}>
+                <X className="size-4" />
+              </button>
+            </div>
+            <div className="flex-1 divide-y divide-line overflow-y-auto overscroll-contain">
+              <AddFriend />
+              <Requests />
+              <FriendList />
+              <Suggestions />
+              <Blocked />
+            </div>
+          </>
+        )}
+      </aside>
+    </>
   );
 }
 
 function Section({ title, description, children }: { title: string; description?: string; children: ReactNode }) {
   return (
-    <Card className="space-y-4">
+    <section className="space-y-3 p-4">
       <div className="space-y-1">
-        <h2 className="font-bold">{title}</h2>
-        {description && <p className="text-sm text-muted">{description}</p>}
+        <h3 className="text-sm font-bold">{title}</h3>
+        {description && <p className="text-xs text-muted">{description}</p>}
       </div>
       {children}
-    </Card>
+    </section>
   );
 }
 
@@ -95,7 +161,7 @@ function AddFriend() {
 
   return (
     <Section title="Add a friend" description="Enter their exact CupStream handle. They see your request and can accept it.">
-      <form onSubmit={submit} className="flex max-w-sm gap-2">
+      <form onSubmit={submit} className="flex gap-2">
         <Input
           value={input}
           onChange={(e) => setInput(e.target.value)}
@@ -197,7 +263,7 @@ function Requests() {
       )}
       {outgoing.length > 0 && (
         <div className="space-y-2">
-          <h3 className="text-sm font-medium">Sent</h3>
+          <h4 className="text-xs font-medium text-muted">Sent</h4>
           <ul className="divide-y divide-line" aria-label="Requests you sent">
             {outgoing.map(({ user }) => (
               <Row key={user.id} user={user} detail="Waiting for an answer">

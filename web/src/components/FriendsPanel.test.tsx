@@ -31,7 +31,7 @@ const live: LiveFriend[] = [
   },
 ];
 
-function setup() {
+function setup(at = '/nowhere?friends') {
   const calls: string[] = [];
   const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
     const method = init?.method ?? 'GET';
@@ -72,15 +72,16 @@ function setup() {
   vi.stubGlobal('fetch', fetchMock);
   vi.stubGlobal('WebSocket', FakeWebSocket);
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const router = createMemoryRouter(routes, { initialEntries: [at] });
   render(
     <QueryClientProvider client={client}>
-      <RouterProvider router={createMemoryRouter(routes, { initialEntries: ['/friends'] })} />
+      <RouterProvider router={router} />
     </QueryClientProvider>,
   );
-  return calls;
+  return Object.assign(calls, { router });
 }
 
-test('the friends page lists friends, requests and suggestions, with their actions', async () => {
+test('the friends panel lists friends, requests and suggestions, with their actions', async () => {
   const calls = setup();
 
   // Bob is live in his room, and can be allowed into Alice's in one click.
@@ -92,7 +93,7 @@ test('the friends page lists friends, requests and suggestions, with their actio
   await waitFor(() => expect(calls).toContain('PUT /api/rooms/abc/allowed/bob {"canStream":false}'));
 
   // Carol's request, also counted in the navigation.
-  expect(screen.getByRole('link', { name: 'Friends, 1 new request' })).toBeInTheDocument();
+  expect(screen.getByRole('button', { name: 'Friends, 1 new request' })).toHaveAttribute('aria-expanded', 'true');
   const incoming = screen.getByRole('list', { name: 'Requests to you' });
   fireEvent.click(within(incoming).getByRole('button', { name: 'Accept' }));
   await waitFor(() => expect(calls).toContain('POST /api/friends/requests/u3/accept'));
@@ -131,4 +132,30 @@ test('notifications appear anywhere and refresh the friends lists', async () => 
   await waitFor(() => expect(calls.filter((c) => c === 'GET /api/friends').length).toBe(before + 2));
   fireEvent.click(within(toast).getByRole('button', { name: 'Dismiss' }));
   expect(screen.queryByRole('status')).not.toBeInTheDocument();
+});
+
+test('the friends panel opens over the current page and closes without leaving it', async () => {
+  const { router } = setup('/nowhere');
+  const toggle = await screen.findByRole('button', { name: 'Friends, 1 new request' });
+  expect(screen.queryByRole('dialog', { name: 'Friends' })).not.toBeInTheDocument();
+
+  fireEvent.click(toggle);
+  const panel = await screen.findByRole('dialog', { name: 'Friends' });
+  expect(router.state.location.pathname + router.state.location.search).toBe('/nowhere?friends');
+  expect(await within(panel).findByRole('list', { name: 'Friends' })).toBeInTheDocument();
+
+  fireEvent.keyDown(window, { key: 'Escape' });
+  await waitFor(() => expect(router.state.location.search).toBe(''));
+  expect(router.state.location.pathname).toBe('/nowhere');
+  expect(screen.queryByRole('dialog', { name: 'Friends' })).not.toBeInTheDocument();
+
+  fireEvent.click(toggle);
+  await screen.findByRole('dialog', { name: 'Friends' });
+  fireEvent.click(screen.getByRole('button', { name: 'Close friends' }));
+  await waitFor(() => expect(router.state.location.search).toBe(''));
+});
+
+test('the old friends page opens the panel', async () => {
+  const { router } = setup('/friends');
+  await waitFor(() => expect(router.state.location.pathname + router.state.location.search).toBe('/?friends'));
 });

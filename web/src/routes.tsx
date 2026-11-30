@@ -1,8 +1,7 @@
-import type { RouteObject } from 'react-router';
+import { Navigate, type RouteObject } from 'react-router';
 import { AppShell } from './components/AppShell';
 import { Admin } from './pages/Admin';
 import { AppAuthorize } from './pages/AppAuthorize';
-import { Friends } from './pages/Friends';
 import { Home } from './pages/Home';
 import { Invite } from './pages/Invite';
 import { Privacy, Terms } from './pages/Legal';
@@ -21,7 +20,8 @@ export const routes: RouteObject[] = [
       { path: 'signup', element: <SignUp /> },
       { path: 'app/authorize', element: <AppAuthorize /> },
       { path: 'settings', element: <Settings /> },
-      { path: 'friends', element: <Friends /> },
+      // Friends used to be a page; it is now a panel that opens over any page.
+      { path: 'friends', element: <Navigate to="/?friends" replace /> },
       { path: 'r/:slug', element: <Room /> },
       { path: 'i/:token', element: <Invite /> },
       { path: 'admin', element: <Admin /> },

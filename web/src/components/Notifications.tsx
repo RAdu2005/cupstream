@@ -49,7 +49,7 @@ export function Notifications({ userId }: { userId: string }) {
               <span className="font-semibold">{n.user.displayName}</span> {text[n.kind]}
             </p>
             <Link
-              to={n.kind === 'friendLive' && n.roomSlug ? `/r/${n.roomSlug}` : '/friends'}
+              to={n.kind === 'friendLive' && n.roomSlug ? `/r/${n.roomSlug}` : { search: '?friends' }}
               onClick={() => dismiss(n.key)}
               className="font-semibold text-accent hover:underline"
             >
