@@ -97,6 +97,8 @@ export const commands = {
   signOut: () => invoke<void>('sign_out'),
   goLive: (room: string | null, linkFallback: boolean, replace: boolean, source: string | null) =>
     invoke<void>('go_live', { room, linkFallback, replace, source }),
+  /** Answers a go-live's question with Cancel: closes the capture it opened. */
+  cancelGoLive: () => invoke<void>('cancel_go_live'),
   listSources: () => invoke<Shareable[]>('list_sources'),
   /** Shares something else while live: the picker's choice, or (null) a new choice in the system's dialog. */
   changeSource: (source: string | null) => invoke<void>('change_source', { source }),

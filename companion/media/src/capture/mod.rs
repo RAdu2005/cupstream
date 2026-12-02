@@ -260,10 +260,26 @@ mod portal {
     use ashpd::desktop::screencast::{CursorMode, Screencast, SelectSourcesOptions, SourceType};
     use std::os::fd::{AsRawFd, OwnedFd};
 
-    /// Keeps the portal session and the PipeWire connection open.
+    /// Keeps the portal session and the PipeWire connection open. Dropped,
+    /// it closes the session (ashpd does not), which ends the sharing and
+    /// the system's indicator of it.
     struct Session {
         _fd: OwnedFd,
-        _session: ashpd::desktop::Session<Screencast>,
+        session: Option<ashpd::desktop::Session<Screencast>>,
+        runtime: Option<tokio::runtime::Handle>,
+    }
+
+    impl Drop for Session {
+        fn drop(&mut self) {
+            let (Some(session), Some(runtime)) = (self.session.take(), &self.runtime) else {
+                return;
+            };
+            runtime.spawn(async move {
+                if let Err(e) = session.close().await {
+                    tracing::warn!("closing the screen-sharing session failed: {e}");
+                }
+            });
+        }
     }
 
     pub async fn open(
@@ -322,7 +338,8 @@ mod portal {
             rate: None,
             _keep: Box::new(Session {
                 _fd: fd,
-                _session: session,
+                session: Some(session),
+                runtime: tokio::runtime::Handle::try_current().ok(),
             }),
         })
     }
