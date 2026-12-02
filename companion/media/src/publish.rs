@@ -9,6 +9,9 @@
 use anyhow::{Context, anyhow};
 use gst::glib;
 use gst::prelude::*;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use crate::audio::AudioCapture;
 use crate::capture::Capture;
@@ -55,6 +58,8 @@ pub struct Publisher {
     /// The capture's own pipeline and the frame clock (not on Windows yet:
     /// D3D11 frames would need the device shared between the pipelines).
     frames: Option<FrameClock>,
+    /// The stream's WebRTC session.
+    session: Session,
 }
 
 impl Publisher {
@@ -80,6 +85,7 @@ impl Publisher {
         // no STUN server is contacted.
         sink.set_property_from_str("congestion-control", "disabled");
         sink.set_property("stun-server", None::<String>);
+        let session = watch_session(&sink);
         pipeline.add(&sink)?;
 
         // Video: capture, a queue that drops frames rather than adding
@@ -224,6 +230,7 @@ impl Publisher {
             audio,
             low,
             frames,
+            session,
         })
     }
 
@@ -274,7 +281,8 @@ impl Publisher {
 
     /// Sorts out an error from the bus: errors of the low-quality version
     /// are handled here (it is removed and tried again) and give None; any
-    /// other error stops the stream and is returned.
+    /// other error stops the stream and is returned. The loss of the
+    /// stream's WebRTC session is one ([`session_lost`]).
     pub fn check(&self, msg: &gst::Message) -> Option<String> {
         let gst::MessageView::Error(e) = msg.view() else {
             return None;
@@ -283,12 +291,11 @@ impl Publisher {
             return None;
         }
         // Name the element: the GStreamer message alone rarely says which.
-        Some(format!(
-            "{}: {} ({})",
-            msg.src().map(|s| s.name().to_string()).unwrap_or_default(),
-            e.error(),
-            e.debug().map(|d| d.to_string()).unwrap_or_default()
-        ))
+        let src = msg.src().map(|s| s.name().to_string()).unwrap_or_default();
+        Some(match e.debug() {
+            Some(debug) => format!("{src}: {} ({debug})", e.error()),
+            None => format!("{src}: {}", e.error()),
+        })
     }
 
     /// Where the low-quality version stands; None when none is published.
@@ -415,6 +422,43 @@ impl Publisher {
         self.audio.as_ref()
     }
 
+    /// After `start`: Some(Ok) once the server receives the stream (its RTCP
+    /// reports arrive), Some(Err) with the error (as `check` gives it) when
+    /// it failed first, None while neither. Takes the errors off the bus.
+    pub fn poll_connected(&self) -> Option<Result<(), String>> {
+        if self.session.connected.load(Ordering::SeqCst) {
+            return Some(Ok(()));
+        }
+        let bus = self.bus();
+        while let Some(msg) = bus.pop_filtered(&[gst::MessageType::Error]) {
+            if let Some(e) = self.check(&msg) {
+                return Some(Err(e));
+            }
+        }
+        None
+    }
+
+    /// Stops publishing without ending the stream, to publish to it again:
+    /// whipclientsink drops its sessions without the WHIP DELETE, which the
+    /// server takes for the end of the stream (and which can take seconds
+    /// when the server is unreachable). The server closes the sessions when
+    /// the next ones arrive, or when MediaMTX notices they are gone, and
+    /// keeps the stream a while for the publisher to come back.
+    pub fn stop_without_ending(&self) {
+        self.session.over.store(true, Ordering::SeqCst);
+        if let Some(low) = &self.low {
+            low.stop();
+        }
+        for name in ["whip", "whip-low"] {
+            if let Some(sink) = self.pipeline.by_name(name) {
+                // As when the server ended it: whipclientsink's one session.
+                sink.property::<glib::Object>("signaller")
+                    .emit_by_name::<bool>("session-ended", &[&"unique"]);
+            }
+        }
+        self.stop();
+    }
+
     /// Stops publishing; whipclientsink ends the WHIP session (DELETE).
     ///
     /// The state change runs on its own thread: whipclientsink ends the
@@ -446,6 +490,117 @@ impl Drop for Publisher {
     fn drop(&mut self) {
         self.stop();
     }
+}
+
+/// Marks the errors `watch_session` posts.
+const SESSION_LOST: &str = "cupstream-session-lost";
+
+/// How long a session may go without RTCP from the server before it counts
+/// as lost, at least. MediaMTX sends a receiver report every second.
+const RTCP_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long a new session may take to get the server's first report.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Whether an error from the bus says a WebRTC session was lost (the server
+/// or the network went away) rather than the pipeline failing: publishing
+/// again may work.
+pub fn session_lost(msg: &gst::Message) -> bool {
+    match msg.view() {
+        gst::MessageView::Error(e) => e.details().is_some_and(|d| d.name() == SESSION_LOST),
+        _ => false,
+    }
+}
+
+/// What `watch_session` knows of a sink's WebRTC session.
+#[derive(Clone, Default)]
+pub(crate) struct Session {
+    /// The server's RTCP reports arrive: it receives the stream.
+    connected: Arc<AtomicBool>,
+    /// The session ended, or was given up: nothing more to report.
+    over: Arc<AtomicBool>,
+}
+
+/// whipclientsink posts no error when its WebRTC session dies. When the
+/// connection fails, it ends the session (the WHIP DELETE) and then sits
+/// idle; when the server goes away, it only notices once ICE consent runs
+/// out, after about 30 seconds, past the server's grace for reconnecting
+/// (15 s). This posts an error from the sink, marked for
+/// [`session_lost`], when the session is removed (which a deliberate stop
+/// does not do), when the server's RTCP stops (none for `RTCP_TIMEOUT`, or
+/// three times the longest gap between two reports so far), or when none
+/// came in `CONNECT_TIMEOUT` (whipclientsink also ends sessions that fail
+/// to negotiate without saying so).
+pub(crate) fn watch_session(sink: &gst::Element) -> Session {
+    let session = Session::default();
+    let over = session.over.clone();
+    let report = move |sink: &gst::Element, why: &str| {
+        if over.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let msg = gst::message::Error::builder(gst::ResourceError::Write, why)
+            .details(gst::Structure::new_empty(SESSION_LOST))
+            .src(sink)
+            .build();
+        let _ = sink.post_message(msg);
+    };
+    let report = Arc::new(report);
+    let removed = report.clone();
+    sink.connect("consumer-removed", false, move |args| {
+        if let Some(sink) = args.first().and_then(|v| v.get::<gst::Element>().ok()) {
+            removed(&sink, "the WebRTC session ended");
+        }
+        None
+    });
+    let s = session.clone();
+    sink.connect("consumer-added", false, move |args| {
+        let sink = args.first()?.get::<gst::Element>().ok()?;
+        let webrtcbin = args.get(2)?.get::<gst::Element>().ok()?;
+        let rtpbin = webrtcbin.downcast_ref::<gst::Bin>()?.by_name("rtpbin")?;
+        // When the last report came, and the longest gap between two.
+        let rtcp = Arc::new(Mutex::new(None::<(Instant, Duration)>));
+        let (r, connected) = (rtcp.clone(), s.connected.clone());
+        rtpbin.connect("on-ssrc-active", false, move |_| {
+            let mut rtcp = r.lock().unwrap();
+            let now = Instant::now();
+            let gap = rtcp.map_or(Duration::ZERO, |(last, gap)| gap.max(now - last));
+            *rtcp = Some((now, gap));
+            connected.store(true, Ordering::SeqCst);
+            None
+        });
+        let (sink, webrtcbin) = (sink.downgrade(), webrtcbin.downgrade());
+        let (report, over) = (report.clone(), s.over.clone());
+        let started = Instant::now();
+        std::thread::spawn(move || {
+            loop {
+                std::thread::sleep(Duration::from_millis(500));
+                // Ended, stopped or stopping: nothing to watch.
+                let (Some(sink), Some(_webrtcbin)) = (sink.upgrade(), webrtcbin.upgrade()) else {
+                    return;
+                };
+                if over.load(Ordering::SeqCst) || sink.current_state() != gst::State::Playing {
+                    return;
+                }
+                let Some((last, gap)) = *rtcp.lock().unwrap() else {
+                    if started.elapsed() > CONNECT_TIMEOUT {
+                        report(&sink, "no RTCP from the server");
+                        return;
+                    }
+                    continue;
+                };
+                let silent = last.elapsed();
+                if silent > RTCP_TIMEOUT.max(gap * 3) {
+                    report(
+                        &sink,
+                        &format!("no RTCP from the server for {} s", silent.as_secs()),
+                    );
+                    return;
+                }
+            }
+        });
+        None
+    });
+    session
 }
 
 /// Before the WHIP session exists, whipclientsink inspects the stream and
@@ -1130,6 +1285,83 @@ mod tests {
             }
         }
         assert!(tried > 0, "no H.264 encoder to test with");
+    }
+
+    /// Audio published to a local WHIP server, which then goes away: once
+    /// the server received it, the sink reports the session lost (RTCP
+    /// stops, or the connection fails) as an error `session_lost`
+    /// recognises. whipclientsink alone carried on silently.
+    #[test]
+    fn lost_sessions_are_reported() {
+        crate::init().unwrap();
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let server = gst::Pipeline::new();
+        let src = gst::ElementFactory::make("whipserversrc")
+            .property("stun-server", None::<String>)
+            .build()
+            .unwrap();
+        src.property::<glib::Object>("signaller")
+            .set_property("host-addr", format!("http://127.0.0.1:{port}"));
+        let s = server.downgrade();
+        src.connect_pad_added(move |_, pad| {
+            let Some(server) = s.upgrade() else { return };
+            let sink = gst::ElementFactory::make("fakesink").build().unwrap();
+            server.add(&sink).unwrap();
+            sink.sync_state_with_parent().unwrap();
+            let _ = pad.link(&sink.static_pad("sink").unwrap());
+        });
+        server.add(&src).unwrap();
+        server.set_state(gst::State::Playing).unwrap();
+
+        let client = gst::parse::launch(
+            "audiotestsrc is-live=true ! opusenc ! whipclientsink name=whip congestion-control=disabled",
+        )
+        .unwrap()
+        .downcast::<gst::Pipeline>()
+        .unwrap();
+        let sink = client.by_name("whip").unwrap();
+        sink.set_property("stun-server", None::<String>);
+        sink.property::<glib::Object>("signaller").set_property(
+            "whip-endpoint",
+            format!("http://127.0.0.1:{port}/whip/endpoint"),
+        );
+        let session = watch_session(&sink);
+        let bus = client.bus().unwrap();
+        client.set_state(gst::State::Playing).unwrap();
+
+        let result = (|| {
+            let error = || {
+                bus.pop_filtered(&[gst::MessageType::Error])
+                    .map(|msg| (session_lost(&msg), format!("{msg:?}")))
+            };
+            let start = Instant::now();
+            while !session.connected.load(Ordering::SeqCst) {
+                if let Some((_, e)) = error() {
+                    anyhow::bail!("before connecting: {e}");
+                }
+                anyhow::ensure!(start.elapsed() < Duration::from_secs(20), "never connected");
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            server.set_state(gst::State::Null)?;
+            let gone = Instant::now();
+            loop {
+                match error() {
+                    Some((true, _)) => return Ok(gone.elapsed()),
+                    Some((false, e)) => anyhow::bail!("not a lost session: {e}"),
+                    None => {}
+                }
+                anyhow::ensure!(gone.elapsed() < Duration::from_secs(40), "nothing reported");
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        })();
+        let _ = client.set_state(gst::State::Null);
+        let _ = server.set_state(gst::State::Null);
+        let after = result.unwrap();
+        eprintln!("reported {after:?} after the server went away");
     }
 
     #[test]

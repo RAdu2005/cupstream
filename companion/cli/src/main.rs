@@ -10,7 +10,7 @@ use cupstream_media::capture::{self, VideoSource};
 use cupstream_media::encoder::{self, Codec};
 use cupstream_media::gst;
 use cupstream_media::low::LowSettings;
-use cupstream_media::publish::{Endpoint, Publisher, VideoSettings};
+use cupstream_media::publish::{self, Endpoint, Publisher, VideoSettings};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -458,24 +458,13 @@ async fn publish(server: &str, args: PublishArgs) -> anyhow::Result<()> {
     }
     eprintln!("encoder: {} ({})", enc.label, enc.factory);
 
-    let mut portal = load("portal.json");
-    let source = parse_source(
-        args.source.as_deref(),
-        if args.pick {
-            None
-        } else {
-            portal.get("restore").cloned()
-        },
-    )?;
-    let cap = capture::open(&source, args.fps, enc.copies_from_capture()).await?;
-    if let Some(t) = &cap.restore_token {
-        portal.insert("restore".into(), t.clone());
-        save("portal.json", &portal)?;
-    }
-    let audio = audio::open(&parse_audio(&args.audio)?)?;
-    for w in audio.iter().flat_map(|a| &a.warnings) {
-        eprintln!("warning: {w}");
-    }
+    let mut now = Current {
+        source: args.source.clone(),
+        height: args.height,
+        fps: args.fps,
+    };
+    let cap = open_capture(now.source.as_deref(), args.pick, now.fps, enc).await?;
+    let audio = open_audio(&args)?;
 
     // Only now create the stream, so its token is not wasted on a failed
     // capture.
@@ -503,14 +492,120 @@ async fn publish(server: &str, args: PublishArgs) -> anyhow::Result<()> {
     if let Some(kbps) = auto {
         eprintln!("video bitrate: {kbps} kbit/s, automatic until the first frame");
     }
-    let mut publisher = Publisher::new(
+    let mut publisher = start_publisher(cap, audio, enc, &args, &now, auto, &dest)?;
+    match &dest.room_slug {
+        Some(slug) => eprintln!("live: {}", client.room_url(slug)),
+        None => eprintln!("publishing to {}", dest.whip_url),
+    }
+
+    let started = tokio::time::Instant::now();
+    let deadline = args.duration.map(|d| started + Duration::from_secs(d));
+    let mut change_at = args.change_after.map(|a| started + Duration::from_secs(a));
+    let result = loop {
+        let until = match (change_at, deadline) {
+            (Some(c), Some(d)) => Some(c.min(d)),
+            (c, d) => c.or(d),
+        };
+        match run_until_stopped(&publisher, until, auto.as_mut()).await {
+            Ok(Ended::Time) if change_at.is_some_and(|c| tokio::time::Instant::now() >= c) => {
+                change_at = None;
+                if let Err(e) = change(&mut publisher, &args, enc, &mut now).await {
+                    break Err(e);
+                }
+            }
+            Ok(Ended::Lost(e)) => {
+                eprintln!("connection lost ({e}); reconnecting");
+                publisher.stop_without_ending();
+                let attempt = reconnect(enc, &args, &now, auto, &dest);
+                tokio::select! {
+                    p = attempt => match p {
+                        Ok(p) => {
+                            eprintln!("reconnected");
+                            publisher = p;
+                        }
+                        Err(e) => break Err(e),
+                    },
+                    _ = tokio::signal::ctrl_c() => break Ok(()),
+                }
+            }
+            Ok(_) => break Ok(()),
+            Err(e) => break Err(e),
+        }
+    };
+    // Stopping sends the WHIP DELETE, which ends the stream; ending it
+    // through the API as well covers a pipeline that died without one.
+    publisher.stop();
+    if let Some(id) = &dest.stream_id
+        && let Err(e) = client.end_stream(id).await
+        && e.downcast_ref::<cupstream_client::ApiError>()
+            .is_none_or(|e| e.status != 404)
+    {
+        eprintln!("ending the stream failed: {e:#}");
+    }
+    result
+}
+
+/// What is published now: the options, changed by --change-* while live.
+/// Reconnecting publishes this again.
+struct Current {
+    source: Option<String>,
+    height: Option<u32>,
+    fps: u32,
+}
+
+/// Opens the capture; the portal's choice is remembered (unless `pick`
+/// asks again) and reused.
+async fn open_capture(
+    source: Option<&str>,
+    pick: bool,
+    fps: u32,
+    enc: &'static encoder::Candidate,
+) -> anyhow::Result<capture::Capture> {
+    let mut portal = load("portal.json");
+    let restore = if pick {
+        None
+    } else {
+        portal.get("restore").cloned()
+    };
+    let cap = capture::open(
+        &parse_source(source, restore)?,
+        fps,
+        enc.copies_from_capture(),
+    )
+    .await?;
+    if let Some(t) = &cap.restore_token {
+        portal.insert("restore".into(), t.clone());
+        save("portal.json", &portal)?;
+    }
+    Ok(cap)
+}
+
+fn open_audio(args: &PublishArgs) -> anyhow::Result<Option<audio::AudioCapture>> {
+    let audio = audio::open(&parse_audio(&args.audio)?)?;
+    for w in audio.iter().flat_map(|a| &a.warnings) {
+        eprintln!("warning: {w}");
+    }
+    Ok(audio)
+}
+
+/// Builds and starts the publisher; `auto` is the automatic bitrate in use.
+fn start_publisher(
+    cap: capture::Capture,
+    audio: Option<audio::AudioCapture>,
+    enc: &'static encoder::Candidate,
+    args: &PublishArgs,
+    now: &Current,
+    auto: Option<u32>,
+    dest: &Destination,
+) -> anyhow::Result<Publisher> {
+    let publisher = Publisher::new(
         cap,
         audio,
         enc,
         VideoSettings {
             bitrate_kbps: args.bitrate.or(auto).unwrap_or_default(),
-            fps: args.fps,
-            height: args.height,
+            fps: now.fps,
+            height: now.height,
             keyframe_secs: args.keyframe_interval,
         },
         &Endpoint {
@@ -528,44 +623,52 @@ async fn publish(server: &str, args: PublishArgs) -> anyhow::Result<()> {
         }),
     )?;
     publisher.start()?;
-    match &dest.room_slug {
-        Some(slug) => eprintln!("live: {}", client.room_url(slug)),
-        None => eprintln!("publishing to {}", dest.whip_url),
-    }
+    Ok(publisher)
+}
 
-    let deadline = args.duration.map(Duration::from_secs);
-    let result = match args.change_after {
-        Some(after) => {
-            let after = Duration::from_secs(after);
-            match run_until_stopped(&publisher, Some(after), auto.as_mut()).await {
-                Ok(true) => {
-                    change(&mut publisher, &args, enc).await?;
-                    run_until_stopped(
-                        &publisher,
-                        deadline.map(|d| d.saturating_sub(after)),
-                        auto.as_mut(),
-                    )
-                    .await
-                    .map(|_| ())
-                }
-                other => other.map(|_| ()),
-            }
+/// After the connection dropped: publishes again to the same stream (its
+/// WHIP URL and token stay valid while the server waits for the publisher
+/// to come back), a few times with backoff, as the app does. An attempt
+/// counts once the server receives the stream.
+async fn reconnect(
+    enc: &'static encoder::Candidate,
+    args: &PublishArgs,
+    now: &Current,
+    auto: Option<u32>,
+    dest: &Destination,
+) -> anyhow::Result<Publisher> {
+    for delay in [1, 2, 4, 8, 8] {
+        tokio::time::sleep(Duration::from_secs(delay)).await;
+        let attempt = async {
+            let cap = open_capture(now.source.as_deref(), false, now.fps, enc).await?;
+            let p = start_publisher(cap, open_audio(args)?, enc, args, now, auto, dest)?;
+            connected(p).await
+        };
+        match attempt.await {
+            Ok(p) => return Ok(p),
+            Err(e) => eprintln!("reconnecting failed: {e:#}"),
         }
-        None => run_until_stopped(&publisher, deadline, auto.as_mut())
-            .await
-            .map(|_| ()),
-    };
-    // Stopping sends the WHIP DELETE, which ends the stream; ending it
-    // through the API as well covers a pipeline that died without one.
-    publisher.stop();
-    if let Some(id) = &dest.stream_id
-        && let Err(e) = client.end_stream(id).await
-        && e.downcast_ref::<cupstream_client::ApiError>()
-            .is_none_or(|e| e.status != 404)
-    {
-        eprintln!("ending the stream failed: {e:#}");
     }
-    result
+    bail!("the connection was lost and reconnecting failed")
+}
+
+/// Waits until the server receives a new publisher's stream. Failing,
+/// the publisher stops without ending the stream, to try again.
+async fn connected(p: Publisher) -> anyhow::Result<Publisher> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let failed = match p.poll_connected() {
+            Some(Ok(())) => return Ok(p),
+            Some(Err(e)) => e,
+            None if tokio::time::Instant::now() >= deadline => "the server received nothing".into(),
+            None => {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                continue;
+            }
+        };
+        p.stop_without_ending();
+        bail!(failed);
+    }
 }
 
 /// Applies the --change-* options while live.
@@ -573,6 +676,7 @@ async fn change(
     publisher: &mut Publisher,
     args: &PublishArgs,
     enc: &'static encoder::Candidate,
+    now: &mut Current,
 ) -> anyhow::Result<()> {
     let height = args
         .change_height
@@ -584,6 +688,7 @@ async fn change(
             height.map_or("the source's size".into(), |h| format!("{h}p"))
         );
         publisher.set_video(height, fps);
+        (now.height, now.fps) = (height, fps);
     }
     if let Some(src) = &args.change_source {
         // The portal asks again: a new choice, not the remembered one.
@@ -591,21 +696,30 @@ async fn change(
         let cap = capture::open(&source, fps, enc.copies_from_capture()).await?;
         eprintln!("sharing {src} now");
         publisher.switch_capture(cap)?;
+        now.source = Some(src.clone());
     }
     Ok(())
 }
 
-/// Follows the pipeline until Ctrl+C, the duration, or an error; prints
-/// changes in captured audio. With `auto` (the automatic bitrate in use),
-/// it follows the size and frame rate encoded. True when the duration ran
-/// out.
+/// Why `run_until_stopped` returned.
+enum Ended {
+    /// Ctrl+C.
+    Stopped,
+    /// The deadline passed.
+    Time,
+    /// The stream's WebRTC session was lost; publishing again may work.
+    Lost(String),
+}
+
+/// Follows the pipeline until Ctrl+C, the deadline, an error or the loss of
+/// the connection; prints changes in captured audio. With `auto` (the
+/// automatic bitrate in use), it follows the size and frame rate encoded.
 async fn run_until_stopped(
     p: &Publisher,
-    duration: Option<Duration>,
+    deadline: Option<tokio::time::Instant>,
     mut auto: Option<&mut u32>,
-) -> anyhow::Result<bool> {
+) -> anyhow::Result<Ended> {
     let bus = p.bus();
-    let deadline = duration.map(|d| tokio::time::Instant::now() + d);
     let mut tick = tokio::time::interval(Duration::from_millis(100));
     let mut last_audio = String::new();
     let mut last_low = None;
@@ -613,22 +727,30 @@ async fn run_until_stopped(
     tokio::pin!(ctrl_c);
     loop {
         tokio::select! {
-            _ = &mut ctrl_c => return Ok(false),
+            _ = &mut ctrl_c => return Ok(Ended::Stopped),
             _ = tick.tick() => {}
         }
         if deadline.is_some_and(|d| tokio::time::Instant::now() >= d) {
-            return Ok(true);
+            return Ok(Ended::Time);
         }
         while let Some(msg) = bus.pop() {
             match msg.view() {
                 gst::MessageView::Error(_) => {
                     if let Some(e) = p.check(&msg) {
+                        if publish::session_lost(&msg) {
+                            return Ok(Ended::Lost(e));
+                        }
                         p.dump_dot("cupstream-error");
                         bail!("{e}");
                     }
                 }
                 gst::MessageView::Warning(w) => eprintln!("warning: {}", w.error()),
-                gst::MessageView::Eos(_) => return Ok(false),
+                // The sources never end: whipclientsink ended its session
+                // (when the low-quality version publishes too, only the
+                // error from `watch_session` says so).
+                gst::MessageView::Eos(_) => {
+                    return Ok(Ended::Lost("the WebRTC session ended".into()));
+                }
                 _ => {}
             }
         }
