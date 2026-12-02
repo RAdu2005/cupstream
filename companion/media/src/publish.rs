@@ -778,6 +778,204 @@ mod tests {
         result.map(|()| sizes)
     }
 
+    /// Colour bars (still: "smpte" has a square of noise), as the test
+    /// source and the capture deliver them.
+    const BARS: &str = "videotestsrc is-live=true pattern=smpte75 ! capsfilter caps=video/x-raw,format=BGRx,width=640,height=360,framerate=30/1";
+
+    /// A decoder for the codec's output, if one is installed.
+    fn decoder(codec: Codec) -> Option<&'static str> {
+        let names: &[&str] = match codec {
+            Codec::H264 => &["avdec_h264", "openh264dec"],
+            Codec::Av1 => &["dav1ddec", "av1dec", "avdec_av1"],
+        };
+        names
+            .iter()
+            .copied()
+            .find(|n| gst::ElementFactory::find(n).is_some())
+    }
+
+    /// A BGRx frame's size and its B, G and R bytes, row by row.
+    fn rgb(sample: &gst::Sample) -> anyhow::Result<((u32, u32), Vec<u8>)> {
+        use gst_video::prelude::*;
+        let info = gst_video::VideoInfo::from_caps(sample.caps().context("caps")?)?;
+        let buffer = sample.buffer().context("buffer")?;
+        let frame = gst_video::VideoFrameRef::from_buffer_ref_readable(buffer, &info)
+            .map_err(|_| anyhow!("unreadable frame"))?;
+        let (w, h) = (frame.width(), frame.height());
+        let stride = frame.plane_stride()[0] as usize;
+        let data = frame.plane_data(0)?;
+        let mut out = Vec::with_capacity((w * h * 3) as usize);
+        for y in 0..h as usize {
+            for px in data[y * stride..][..w as usize * 4].chunks(4) {
+                out.extend_from_slice(&px[..3]);
+            }
+        }
+        Ok(((w, h), out))
+    }
+
+    /// How close the 16th frame encoded with `cand`, decoded, is to the
+    /// bars it was made from: the PSNR of its RGB in dB. With
+    /// `via_capture`, frames take the publisher's way: the capture's copy,
+    /// the frame clock, the copy, the tee and a queue. Without, they go
+    /// straight from the source into the converter, as in the probe.
+    fn psnr(cand: &'static Candidate, via_capture: bool) -> anyhow::Result<f64> {
+        crate::init()?;
+        let reference = {
+            let src = gst::parse::bin_from_description(BARS, true)?;
+            let sink = gst_app::AppSink::builder().build();
+            let p = gst::Pipeline::new();
+            p.add_many([src.upcast_ref(), sink.upcast_ref::<gst::Element>()])?;
+            src.link(&sink)?;
+            p.set_state(gst::State::Playing)?;
+            let sample = sink.try_pull_sample(gst::ClockTime::from_seconds(5));
+            let _ = p.set_state(gst::State::Null);
+            sample.context("no reference frame")?
+        };
+
+        let pipeline = gst::Pipeline::new();
+        let capture = gst::parse::bin_from_description(
+            &format!("{BARS} ! {}", crate::capture::capture_tail()),
+            true,
+        )?;
+        let frames = if via_capture && cfg!(not(windows)) {
+            #[cfg(target_os = "linux")]
+            let contexts = if cand.shares_gl() {
+                crate::gl::shared_contexts()?
+            } else {
+                vec![]
+            };
+            #[cfg(not(target_os = "linux"))]
+            let contexts = vec![];
+            for c in &contexts {
+                pipeline.set_context(c);
+            }
+            Some(FrameClock::new(
+                &capture,
+                cand.capture_copy_description(),
+                cand.capture_caps(),
+                contexts,
+                30,
+                pipeline.bus().unwrap(),
+            )?)
+        } else {
+            None
+        };
+        let video_in: gst::Element = match &frames {
+            Some(f) => f.source.clone().upcast(),
+            None => capture.upcast(),
+        };
+        // The publisher's copy, tee and queue; the probe has none of them.
+        let mut chain = vec![video_in];
+        if via_capture {
+            if let Some(copy) = cand.copy_description().map(copy_bin).transpose()? {
+                chain.push(copy.upcast());
+            }
+            chain.push(
+                gst::ElementFactory::make("tee")
+                    .property("allow-not-linked", true)
+                    .build()?,
+            );
+            chain.push(gst::ElementFactory::make("queue").build()?);
+        }
+        let upload = gst::parse::bin_from_description(&cand.upload_description(None), true)?;
+        lock_size(
+            &upload.static_pad("sink").unwrap(),
+            upload.by_name("size").unwrap(),
+            None,
+        );
+        let enc = cand.make(&encoder::Settings {
+            bitrate_kbps: 4000,
+            fps: 30,
+            keyframe_secs: 1,
+        })?;
+        let caps = gst::ElementFactory::make("capsfilter")
+            .property("caps", cand.output_caps(Profile::Best))
+            .build()?;
+        let decode = gst::parse::bin_from_description(
+            &format!(
+                "{} ! {} ! videoconvert ! capsfilter caps=video/x-raw,format=BGRx",
+                match cand.codec {
+                    Codec::H264 => "h264parse",
+                    Codec::Av1 => "av1parse",
+                },
+                decoder(cand.codec).context("no decoder")?
+            ),
+            true,
+        )?;
+        let sink = gst_app::AppSink::builder().sync(false).build();
+        chain.extend([
+            upload.upcast(),
+            enc,
+            caps,
+            decode.upcast(),
+            sink.clone().upcast(),
+        ]);
+        pipeline.add_many(&chain)?;
+        gst::Element::link_many(&chain)?;
+
+        pipeline.set_state(gst::State::Playing)?;
+        if let Some(f) = &frames {
+            f.start(&pipeline)?;
+        }
+        let bus = pipeline.bus().unwrap();
+        let decoded = (|| {
+            for _ in 0..15 {
+                if let Some(msg) = bus.pop_filtered(&[gst::MessageType::Error])
+                    && let gst::MessageView::Error(e) = msg.view()
+                {
+                    anyhow::bail!("{}", e.error());
+                }
+                sink.try_pull_sample(gst::ClockTime::from_seconds(5))
+                    .context("no decoded frame")?;
+            }
+            sink.try_pull_sample(gst::ClockTime::from_seconds(5))
+                .context("no decoded frame")
+        })();
+        if let Some(f) = &frames {
+            f.stop();
+        }
+        let _ = pipeline.set_state(gst::State::Null);
+        let decoded = decoded?;
+
+        let (a, b) = (rgb(&reference)?, rgb(&decoded)?);
+        anyhow::ensure!(a.0 == b.0, "decoded {:?}, not {:?}", b.0, a.0);
+        let sum: f64 =
+            a.1.iter()
+                .zip(&b.1)
+                .map(|(&x, &y)| (f64::from(x) - f64::from(y)).powi(2))
+                .sum();
+        let mse = sum / a.1.len() as f64;
+        Ok(10.0 * (255.0 * 255.0 / mse.max(1e-9)).log10())
+    }
+
+    /// Each encoder that works here gets the picture across: not black,
+    /// close to the source. Through the capture's copy, as the publisher
+    /// runs it, and straight into the converter, as the probe does. The
+    /// GL path once encoded black when the source wrote into buffers
+    /// glupload offered it (see `Candidate::capture_copy_description`).
+    #[test]
+    fn encoders_keep_the_picture() {
+        crate::init().unwrap();
+        let mut tried = 0;
+        for cand in encoder::CANDIDATES {
+            if decoder(cand.codec).is_none() || cand.probe().is_err() {
+                continue;
+            }
+            tried += 1;
+            for via_capture in [true, false] {
+                let db = psnr(cand, via_capture).unwrap_or_else(|e| {
+                    panic!("{} (via the capture: {via_capture}): {e:#}", cand.factory)
+                });
+                assert!(
+                    db > 25.0,
+                    "{} (via the capture: {via_capture}): {db:.1} dB",
+                    cand.factory
+                );
+            }
+        }
+        assert!(tried > 0, "no encoder to test with");
+    }
+
     #[test]
     fn odd_source_sizes_encode() {
         crate::init().unwrap();

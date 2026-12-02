@@ -204,9 +204,11 @@ impl Candidate {
             // the frame at the size "size" asks for. Not glcolorscale: at
             // the source's own size it passes frames through and then
             // refuses another size while live (GStreamer 1.28). GL filters
-            // take RGBA, hence a conversion on each side.
+            // take RGBA, hence a conversion on each side. The identity is
+            // for frames in system memory (the probe's); see
+            // `capture_copy_description`.
             Upload::Gl => format!(
-                "glupload ! glcolorconvert ! glshader ! capsfilter name=size caps=\"video/x-raw(memory:GLMemory),format=RGBA{size}\" ! glcolorconvert ! capsfilter caps=\"video/x-raw(memory:GLMemory),format=NV12\""
+                "identity drop-allocation=true ! glupload ! glcolorconvert ! glshader ! capsfilter name=size caps=\"video/x-raw(memory:GLMemory),format=RGBA{size}\" ! glcolorconvert ! capsfilter caps=\"video/x-raw(memory:GLMemory),format=NV12\""
             ),
             Upload::D3d11 => format!(
                 "d3d11upload ! d3d11convert ! capsfilter name=size caps=\"video/x-raw(memory:D3D11Memory),format=NV12{size}\""
@@ -257,11 +259,21 @@ impl Candidate {
     /// texture stays on the GPU: NVIDIA's are tiled, which GStreamer does
     /// not export as DMA-BUF, so it crosses as GL memory instead (see
     /// `shares_gl`). Other sources (X11, the test source) are uploaded.
+    ///
+    /// The identity keeps a source from writing its frames into buffers
+    /// glupload offers it. For frames in system memory, glupload (GStreamer
+    /// 1.28, with access to /dev/udmabuf) offers memfd buffers, which it
+    /// then imports as DMA-BUF into a GL_TEXTURE_2D texture. NVIDIA's EGL
+    /// imports linear RGB DMA-BUFs only as external textures, so the import
+    /// fails ("<image> and <target> are incompatible"), glupload does not
+    /// notice, and the frames are black. Sources that allocate their own
+    /// buffers (videotestsrc then, ximagesrc and pipewiresrc always) have
+    /// them copied in instead; DMA-BUF from PipeWire is imported as before.
     pub fn capture_copy_description(&self) -> Option<&'static str> {
         match self.upload {
             Upload::Va => Some("vapostproc ! capsfilter caps=\"video/x-raw(memory:DMABuf)\""),
             Upload::Gl => Some(
-                "glupload ! glcolorconvert ! glshader ! capsfilter caps=\"video/x-raw(memory:GLMemory),format=RGBA\"",
+                "identity drop-allocation=true ! glupload ! glcolorconvert ! glshader ! capsfilter caps=\"video/x-raw(memory:GLMemory),format=RGBA\"",
             ),
             _ => None,
         }
