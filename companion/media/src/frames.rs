@@ -435,12 +435,18 @@ mod tests {
     /// NVENC on Linux: frames cross from the capture's pipeline to the
     /// publishing pipeline as GL textures, in a context the publishing
     /// side's GL elements share, so they are not copied through system
-    /// memory. Skipped where OpenGL is not available.
+    /// memory. Skipped where OpenGL or GStreamer's GL plugin is missing.
     #[cfg(target_os = "linux")]
     #[test]
     fn gl_frames_cross_on_the_gpu() {
         use gst_gl::prelude::*;
         crate::init().unwrap();
+        if ["glupload", "glcolorconvert", "glshader"]
+            .iter()
+            .any(|e| gst::ElementFactory::find(e).is_none())
+        {
+            return;
+        }
         let Ok(contexts) = crate::gl::shared_contexts() else {
             return;
         };
