@@ -11,6 +11,7 @@ mod frames;
 mod gl;
 pub mod low;
 pub mod publish;
+mod va;
 pub mod watch;
 
 pub use gst;
