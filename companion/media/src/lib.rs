@@ -96,6 +96,8 @@ pub const REQUIRED_ELEMENTS: &[&str] = &[
     #[cfg(windows)]
     "d3d11screencapturesrc",
     #[cfg(windows)]
+    "d3d11compositor",
+    #[cfg(windows)]
     "d3d11convert",
     #[cfg(windows)]
     "d3d11upload",
