@@ -31,7 +31,7 @@ import {
   type Resolution,
   type Warning,
 } from '@/lib/capture';
-import { Button } from './ui';
+import { Button, Field, InfoTip } from './ui';
 
 export function useBroadcast() {
   return useSyncExternalStore(broadcast.subscribe, broadcast.getState);
@@ -73,14 +73,18 @@ export function GoLiveDialog({ onClose }: { onClose: () => void }) {
   );
 }
 
-function Option({ icon, title, badge, children }: { icon: ReactNode; title: string; badge?: string; children: ReactNode }) {
+function Option(props: { icon: ReactNode; title: string; badge?: string; info?: ReactNode; children: ReactNode }) {
+  const { icon, title, badge, info, children } = props;
   return (
     <section className="space-y-3 rounded-lg border border-line bg-bg p-4">
-      <h3 className="flex items-center gap-2 font-semibold">
-        {icon}
-        {title}
-        {badge && <span className="rounded bg-accent/15 px-1.5 text-xs font-semibold text-accent">{badge}</span>}
-      </h3>
+      <div className="flex items-center gap-2">
+        <h3 className="flex items-center gap-2 font-semibold">
+          {icon}
+          {title}
+          {badge && <span className="rounded bg-accent/15 px-1.5 text-xs font-semibold text-accent">{badge}</span>}
+        </h3>
+        {info && <InfoTip>{info}</InfoTip>}
+      </div>
       {children}
     </section>
   );
@@ -98,10 +102,12 @@ function desktopOS(): 'Windows' | 'Linux' | null {
 function AppOption() {
   const os = desktopOS();
   return (
-    <Option icon={<Monitor className="size-4 text-accent" aria-hidden />} title="CupStream app" badge="Recommended">
-      <p className="text-sm text-muted">
-        Hardware encoding, a picker for screens and windows, and your computer’s sound without your Discord call.
-      </p>
+    <Option
+      icon={<Monitor className="size-4 text-accent" aria-hidden />}
+      title="CupStream app"
+      badge="Recommended"
+      info="Hardware encoding, a picker for screens and windows, and your computer’s sound without your Discord call."
+    >
       <div className="flex flex-wrap items-center gap-3">
         <Button variant="secondary" disabled>
           <Download className="size-4" aria-hidden /> {os ? `Download for ${os}` : 'Download'}
@@ -134,7 +140,11 @@ function BrowserOption({ state }: { state: BroadcastState }) {
     );
   }
   return (
-    <Option icon={<MonitorUp className="size-4" aria-hidden />} title="Stream from this browser">
+    <Option
+      icon={<MonitorUp className="size-4" aria-hidden />}
+      title="Stream from this browser"
+      info="Nothing to install. Your browser chooses how to encode, and what sound it can share depends on the browser."
+    >
       {state.phase === 'idle' && !state.question ? <BrowserSetup error={state.error} /> : <BroadcastStatus state={state} />}
     </Option>
   );
@@ -163,6 +173,7 @@ function BrowserSetup({ error }: { error?: string }) {
   const [settings, setSettings] = useState<CaptureSettings>(loadSettings);
   const [screen, setScreen] = useState<MediaStream | null>(() => broadcast.leftover?.screen ?? null);
   const [audioChoice, setAudioChoice] = useState(AUDIO_NONE);
+  const soundId = useId();
   const [devices, setDevices] = useState<AudioDevice[]>([]);
   const [pickError, setPickError] = useState('');
   const [starting, setStarting] = useState(false);
@@ -250,9 +261,6 @@ function BrowserSetup({ error }: { error?: string }) {
 
   return (
     <div className="space-y-4">
-      <p className="text-sm text-muted">
-        Nothing to install. Your browser chooses how to encode, and what sound it can share depends on the browser.
-      </p>
       <div className="grid gap-3 sm:grid-cols-2">
         <Field label="Resolution">
           <select
@@ -348,9 +356,16 @@ function BrowserSetup({ error }: { error?: string }) {
             </div>
           </div>
           <Warnings warnings={warnings} />
-          <Field label="Sound">
+          <Field
+            label="Sound"
+            htmlFor={soundId}
+            info={
+              devices.some((d) => d.monitor) &&
+              '“Monitor of …” devices carry what your computer plays, which includes your Discord call if it plays there.'
+            }
+          >
             <div className="flex flex-wrap items-center gap-2">
-              <select className={`${selectClass} min-w-0 flex-1`} value={audioChoice} onChange={(e) => setAudioChoice(e.target.value)}>
+              <select id={soundId} className={`${selectClass} min-w-0 flex-1`} value={audioChoice} onChange={(e) => setAudioChoice(e.target.value)}>
                 {captured?.screenAudio && <option value={AUDIO_SCREEN}>Sound shared with the screen</option>}
                 {!devicesHidden &&
                   devices.map((d) => (
@@ -367,11 +382,6 @@ function BrowserSetup({ error }: { error?: string }) {
               )}
             </div>
           </Field>
-          {devices.some((d) => d.monitor) && (
-            <p className="text-xs text-muted">
-              “Monitor of …” devices carry what your computer plays, which includes your Discord call if it plays there.
-            </p>
-          )}
         </div>
       )}
 
@@ -387,15 +397,6 @@ function BrowserSetup({ error }: { error?: string }) {
 }
 
 const selectClass = 'h-9 w-full rounded-md border border-line bg-bg px-2 text-sm focus:border-accent focus:outline-none';
-
-function Field({ label, children }: { label: string; children: ReactNode }) {
-  return (
-    <label className="block space-y-1.5">
-      <span className="text-sm font-medium">{label}</span>
-      {children}
-    </label>
-  );
-}
 
 function surfaceLabel(surface: string | undefined) {
   switch (surface) {
@@ -578,7 +579,7 @@ function BroadcastStatus({ state }: { state: BroadcastState }) {
           </Link>
         </div>
       )}
-      <p className="text-xs text-muted">Keep this tab open while you stream. You can browse CupStream in it meanwhile.</p>
+      <p className="text-xs text-muted">Keep this tab open while you stream.</p>
       <Button variant="secondary" onClick={() => void broadcast.stop()}>
         Stop streaming
       </Button>
@@ -596,9 +597,11 @@ function ObsOption() {
     <details className="group rounded-lg border border-line bg-bg p-4">
       <summary className="cursor-pointer font-semibold">OBS (advanced)</summary>
       <div className="mt-3 space-y-3 text-sm">
-        <p className="text-muted">
-          In OBS, open Settings → Stream and choose <strong>WHIP</strong>. Use H.264 or AV1 with B-frames off and a 1–2
-          second keyframe interval.
+        <p className="flex items-center gap-1.5 text-muted">
+          <span>
+            In OBS, under Settings → Stream, choose <strong>WHIP</strong>.
+          </span>
+          <InfoTip>Use H.264 or AV1 with B-frames off and a 1–2 second keyframe interval.</InfoTip>
         </p>
         {key.data && <CopyRow label="Server" value={key.data.whipUrl} />}
         {regenerate.data ? (

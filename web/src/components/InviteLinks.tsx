@@ -2,7 +2,7 @@ import { Copy, Link2 } from 'lucide-react';
 import { useState, type FormEvent } from 'react';
 import { useCreateInvite, useInvites, useRevokeInvite } from '@/api/invites';
 import type { CreateInviteRequest, Invite } from '@/api/types.gen';
-import { Button, Input } from './ui';
+import { Button, InfoTip, Input } from './ui';
 
 type Expiry = CreateInviteRequest['expiry'];
 
@@ -39,10 +39,6 @@ export function InviteLinks({ slug }: { slug: string }) {
 
   return (
     <div className="space-y-4">
-      <p className="text-sm text-muted">
-        Anyone who opens a link and signs in can watch while it is valid. They are not added to your allowed list, and
-        revoking the link removes them.
-      </p>
       <form onSubmit={submit} className="grid gap-3 sm:grid-cols-2">
         <label className="space-y-1.5">
           <span className="text-sm font-medium">Expires after</span>
@@ -96,7 +92,13 @@ export function InviteLinks({ slug }: { slug: string }) {
       )}
 
       <div className="space-y-2 border-t border-line pt-4">
-        <h3 className="text-sm font-medium">Active links</h3>
+        <div className="flex items-center gap-1.5">
+          <h3 className="text-sm font-medium">Active links</h3>
+          <InfoTip>
+            Anyone who opens a link and signs in can watch while it is valid. They are not added to your allowed list,
+            and revoking the link removes them.
+          </InfoTip>
+        </div>
         {invites.data?.length === 0 && <p className="text-sm text-muted">No links yet.</p>}
         {revoke.error && <p className="text-sm text-danger">{revoke.error.message}</p>}
         <ul className="divide-y divide-line">

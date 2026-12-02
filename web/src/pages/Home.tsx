@@ -39,9 +39,7 @@ function SignedIn({ user }: { user: User }) {
               <div>
                 <p className="font-semibold">Your room</p>
                 <p className="text-sm text-muted">
-                  {own.streams.length > 0
-                    ? `Live now: ${names(own.streams.map((s) => s.user.displayName))}`
-                    : 'Go live there with the Go live button at the top, and invite people from the room.'}
+                  {own.streams.length > 0 ? `Live now: ${names(own.streams.map((s) => s.user.displayName))}` : 'Nobody is live'}
                 </p>
               </div>
             </div>
@@ -69,9 +67,7 @@ function SignedIn({ user }: { user: User }) {
       <section aria-label="Rooms you can enter" className="space-y-2">
         <h2 className="font-semibold">Rooms you can enter</h2>
         {home.isSuccess && others.length === 0 ? (
-          <p className="text-sm text-muted">
-            When someone adds you to their room or sends you an invite link, their room appears here.
-          </p>
+          <p className="text-sm text-muted">None yet. Rooms you are allowed into or invited to appear here.</p>
         ) : (
           <RoomList rooms={others} />
         )}

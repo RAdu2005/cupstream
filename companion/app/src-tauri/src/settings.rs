@@ -104,7 +104,7 @@ impl Default for Settings {
             bitrate_kbps: None,
             codec: "h264".into(),
             encoder: None,
-            audio: Audio::ExceptDiscord,
+            audio: Audio::Everything,
             audio_app: String::new(),
             hotkey: "Ctrl+Shift+F9".into(),
             low_quality: true,

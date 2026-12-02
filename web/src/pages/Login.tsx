@@ -106,10 +106,7 @@ function SignInCard({ next, error, className }: { next: string; error: string | 
   const oauth = list.filter((p): p is Exclude<AuthProvider, 'dev'> => p !== 'dev');
   return (
     <Card className={clsx('space-y-5 shadow-2xl shadow-black/40', className)}>
-      <div className="space-y-1">
-        <h2 className="text-xl font-bold">{next === '/' ? 'Sign in to CupStream' : 'Sign in to continue'}</h2>
-        <p className="text-sm text-muted">Use an account you already have. CupStream never sees your password.</p>
-      </div>
+      <h2 className="text-xl font-bold">{next === '/' ? 'Sign in to CupStream' : 'Sign in to continue'}</h2>
       {error && <p className="rounded-md bg-danger/10 p-3 text-sm text-danger">{oauthErrors[error] ?? oauthErrors.internal}</p>}
       {providers.isPending ? null : list.length === 0 ? (
         <p className="text-sm text-muted">No sign-in methods are configured on this server.</p>

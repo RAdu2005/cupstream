@@ -112,7 +112,6 @@ export function RoomStreams({ room, viewerStats }: { room: Room; viewerStats: Re
       <Card className="flex flex-col items-center justify-center gap-2 py-16 text-center">
         <Radio className="size-8 text-muted" aria-hidden />
         <p className="font-semibold">Nobody is live in this room</p>
-        <p className="text-sm text-muted">Streams appear here as soon as someone goes live.</p>
       </Card>
     );
   }

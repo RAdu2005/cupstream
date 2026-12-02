@@ -71,7 +71,7 @@ test('lists the own room, friends who are live and the rooms one may enter', asy
 test('explains where rooms come from when there are none', async () => {
   setup({ rooms: [{ slug: 'own', kind: 'link', owner: alice, access: 'own', canStream: true, streams: [live(alice, 0)] }], friendsLive: [] });
   expect(await screen.findByText('Live now: Alice')).toBeInTheDocument();
-  expect(screen.getByText(/When someone adds you to their room/)).toBeInTheDocument();
+  expect(screen.getByText(/Rooms you are allowed into or invited to appear here/)).toBeInTheDocument();
   expect(screen.queryByRole('region', { name: 'Friends live now' })).not.toBeInTheDocument();
 });
 
