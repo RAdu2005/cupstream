@@ -282,3 +282,29 @@ test('streams with a low-quality version get a quality picker, remembered per br
   fireEvent.click(screen.getByRole('radio', { name: 'Grid' }));
   expect(bobs.queryByRole('combobox')).not.toBeInTheDocument();
 });
+
+test('a watched stream has stats for nerds', async () => {
+  setup([json(200, { ...room, streams: [{ ...stream, state: 'live', bitrate: 6e6, videoCodec: 'av1' }] })]);
+  const cards = within(await screen.findByRole('region', { name: 'Live in this room' }));
+  fireEvent.click(cards.getByRole('button', { name: "Watch Alice's stream" }));
+  const player = within(screen.getByRole('group', { name: "Alice's stream" }));
+  fireEvent.click(player.getByRole('button', { name: 'Stats for nerds' }));
+
+  const stats = within(player.getByRole('region', { name: 'Stats for nerds' }));
+  const server = within(stats.getByRole('region', { name: 'Server' }));
+  expect(server.getByText('6.0 Mbps, 0.0% lost')).toBeInTheDocument();
+  expect(stats.getByText('Alice, from OBS')).toBeInTheDocument();
+  // Nothing was received (jsdom has no WebRTC): the rest is unknown.
+  expect(within(stats.getByRole('region', { name: 'Connection' })).getAllByText('–').length).toBeGreaterThan(0);
+
+  fireEvent.click(stats.getByRole('button', { name: 'Close stats for nerds' }));
+  expect(player.queryByRole('region', { name: 'Stats for nerds' })).not.toBeInTheDocument();
+});
+
+test('the room link shows as a QR code', async () => {
+  setup([json(200, room)]);
+  fireEvent.click(await screen.findByRole('button', { name: 'Show QR code' }));
+  const dialog = within(screen.getByRole('dialog', { name: 'Open this room on another device' }));
+  expect(dialog.getByRole('img', { name: `QR code of ${window.location.origin}/r/abc` })).toBeInTheDocument();
+  expect(dialog.getByText(/others also need an invite link/)).toBeInTheDocument();
+});

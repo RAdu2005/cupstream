@@ -1,10 +1,11 @@
 import clsx from 'clsx';
-import { Loader2, Maximize, Minimize, Pause, Play, Volume2, VolumeX, X } from 'lucide-react';
-import { useEffect, useRef, useState, type ReactNode } from 'react';
-import type { Stream } from '@/api/types.gen';
+import { Activity, Loader2, Maximize, Minimize, Pause, Play, Volume2, VolumeX, X } from 'lucide-react';
+import { useEffect, useRef, useState, type PointerEvent, type ReactNode } from 'react';
+import type { Stream, ViewerStats } from '@/api/types.gen';
 import { CODEC_LABELS, decodedEverywhere } from '@/lib/codecs';
 import { hasLow, type QualityChoice } from '@/lib/quality';
 import { UNSUPPORTED_CODEC, type SessionView } from '@/lib/roomSessions';
+import { StatsForNerds } from './StatsForNerds';
 
 type Props = {
   stream: Stream;
@@ -20,6 +21,10 @@ type Props = {
   badge?: ReactNode;
   /** The viewer's quality choice; the picker shows when the stream has a low-quality version. */
   quality: QualityChoice;
+  /** The peer connection of the session shown, for the stats for nerds. */
+  peer: () => RTCPeerConnection | undefined;
+  /** How the streamer's viewers receive the stream; only the streamer gets it. */
+  viewerStats?: ViewerStats;
   onQuality: (choice: QualityChoice) => void;
   onMute: (muted: boolean) => void;
   onVolume: (volume: number) => void;
@@ -30,13 +35,39 @@ type Props = {
   onFocus?: () => void;
 };
 
+/** How long the controls stay after the last mouse move or tap. */
+const CONTROLS_MS = 3000;
+
+type WebkitDocument = Document & { webkitFullscreenElement?: Element | null; webkitExitFullscreen?: () => void };
+type WebkitElement = HTMLElement & { webkitRequestFullscreen?: () => void };
+type WebkitVideo = HTMLVideoElement & { webkitEnterFullscreen?: () => void };
+
 /** One watched stream: its video and controls. The session is opened by the room page. */
-export function Player({ stream, session, muted, volume, paused, compact, badge, quality, ...on }: Props) {
+export function Player({ stream, session, muted, volume, paused, compact, badge, quality, peer, viewerStats, ...on }: Props) {
   const box = useRef<HTMLDivElement>(null);
   const video = useRef<HTMLVideoElement>(null);
   const [frames, setFrames] = useState(false);
   const [fullscreen, setFullscreen] = useState(false);
+  const [stats, setStats] = useState(false);
   const media = session?.media ?? null;
+
+  // The controls show while the mouse moves over the video or rests on them,
+  // and on touch screens a tap on the video shows or hides them.
+  const [shown, setShown] = useState(false);
+  const hideTimer = useRef<ReturnType<typeof setTimeout>>(undefined);
+  const overControls = useRef(false);
+  const lastPointer = useRef('mouse');
+  function reveal() {
+    setShown(true);
+    clearTimeout(hideTimer.current);
+    hideTimer.current = setTimeout(() => !overControls.current && setShown(false), CONTROLS_MS);
+  }
+  function hide() {
+    clearTimeout(hideTimer.current);
+    setShown(false);
+  }
+  useEffect(() => () => clearTimeout(hideTimer.current), []);
+  const mouse = (e: PointerEvent) => e.pointerType === 'mouse';
 
   useEffect(() => {
     const v = video.current;
@@ -50,14 +81,41 @@ export function Player({ stream, session, muted, volume, paused, compact, badge,
   }, [volume]);
 
   useEffect(() => {
-    const onChange = () => setFullscreen(document.fullscreenElement === box.current);
+    const doc = document as WebkitDocument;
+    const onChange = () => setFullscreen(!!box.current && (doc.fullscreenElement ?? doc.webkitFullscreenElement) === box.current);
     document.addEventListener('fullscreenchange', onChange);
-    return () => document.removeEventListener('fullscreenchange', onChange);
+    document.addEventListener('webkitfullscreenchange', onChange);
+    // iOS pauses the video when it leaves its own fullscreen player.
+    const v = video.current;
+    const resume = () => void v?.play().catch(() => undefined);
+    v?.addEventListener('webkitendfullscreen', resume);
+    return () => {
+      document.removeEventListener('fullscreenchange', onChange);
+      document.removeEventListener('webkitfullscreenchange', onChange);
+      v?.removeEventListener('webkitendfullscreen', resume);
+    };
   }, []);
 
+  /**
+   * Fullscreen for the player and its controls where the browser allows it.
+   * An iPhone only shows a video fullscreen in its own player, controls and all.
+   */
   function toggleFullscreen() {
-    if (document.fullscreenElement) void document.exitFullscreen();
-    else void box.current?.requestFullscreen?.();
+    const doc = document as WebkitDocument;
+    if (doc.fullscreenElement ?? doc.webkitFullscreenElement) {
+      if (doc.exitFullscreen) void doc.exitFullscreen().catch(() => undefined);
+      else doc.webkitExitFullscreen?.();
+      return;
+    }
+    const el = box.current as WebkitElement | null;
+    const v = video.current as WebkitVideo | null;
+    if (el?.requestFullscreen) {
+      void el.requestFullscreen().then(() => v && lockLandscape(v), () => undefined);
+    } else if (el?.webkitRequestFullscreen) {
+      el.webkitRequestFullscreen();
+    } else {
+      v?.webkitEnterFullscreen?.();
+    }
   }
 
   const label = `${stream.user.displayName}'s stream`;
@@ -86,6 +144,7 @@ export function Player({ stream, session, muted, volume, paused, compact, badge,
   }
 
   const iconSize = compact ? 'size-3.5' : 'size-4';
+  const controls = shown || paused;
   const low = session?.quality === 'low';
   // Only the low-quality version plays when this browser cannot decode the source.
   const sourceUnplayable = !!session?.sourceUnplayable;
@@ -96,7 +155,18 @@ export function Player({ stream, session, muted, volume, paused, compact, badge,
       ref={box}
       role="group"
       aria-label={label}
-      className={clsx('group relative overflow-hidden rounded-lg bg-black', fullscreen ? 'size-full' : 'aspect-video')}
+      className={clsx(
+        'relative overflow-hidden rounded-lg bg-black',
+        // A landscape phone sees the whole player, controls included.
+        fullscreen ? 'size-full' : 'mx-auto aspect-video max-h-[100dvh]',
+        fullscreen && !controls && 'cursor-none',
+      )}
+      onPointerDown={(e) => {
+        lastPointer.current = e.pointerType;
+        if (!mouse(e) && shown) reveal(); // a tap on the controls keeps them
+      }}
+      onPointerMove={(e) => mouse(e) && reveal()}
+      onPointerLeave={(e) => mouse(e) && hide()}
     >
       <video
         ref={video}
@@ -105,8 +175,14 @@ export function Player({ stream, session, muted, volume, paused, compact, badge,
         playsInline
         muted={muted}
         aria-label={label}
-        onPlaying={() => setFrames(true)}
-        onClick={on.onFocus}
+        onPlaying={() => {
+          setFrames(true);
+          reveal(); // so that touch screens show where the controls are
+        }}
+        onClick={() => {
+          if (on.onFocus) on.onFocus();
+          else if (lastPointer.current !== 'mouse') (shown ? hide : reveal)();
+        }}
         onDoubleClick={compact ? undefined : toggleFullscreen}
       />
       {overlay && (
@@ -115,6 +191,17 @@ export function Player({ stream, session, muted, volume, paused, compact, badge,
         </div>
       )}
       {badge && <div className="absolute top-2 left-2">{badge}</div>}
+      {stats && !compact && (
+        <StatsForNerds
+          stream={stream}
+          session={session}
+          quality={quality}
+          peer={peer}
+          video={video}
+          viewerStats={viewerStats}
+          onClose={() => setStats(false)}
+        />
+      )}
       {low && (
         <span
           className="absolute top-2 right-2 rounded bg-black/70 px-1.5 py-0.5 text-xs font-semibold"
@@ -131,8 +218,15 @@ export function Player({ stream, session, muted, volume, paused, compact, badge,
       <div
         className={clsx(
           'absolute inset-x-0 bottom-0 flex items-center gap-1 bg-gradient-to-t from-black/80 to-transparent p-1.5 transition-opacity',
-          'opacity-100 sm:opacity-0 sm:group-focus-within:opacity-100 sm:group-hover:opacity-100',
+          // Hidden controls let taps through to the video, which shows them; the keyboard shows them too.
+          !controls && 'pointer-events-none opacity-0 has-focus-visible:pointer-events-auto has-focus-visible:opacity-100',
         )}
+        onPointerEnter={(e) => mouse(e) && (overControls.current = true)}
+        onPointerLeave={(e) => {
+          if (!mouse(e)) return;
+          overControls.current = false;
+          reveal();
+        }}
       >
         <Control label={paused ? 'Resume' : 'Pause'} onClick={() => on.onPause(!paused)}>
           {paused ? <Play className={iconSize} /> : <Pause className={iconSize} />}
@@ -149,7 +243,8 @@ export function Player({ stream, session, muted, volume, paused, compact, badge,
             value={muted ? 0 : volume}
             onChange={(e) => on.onVolume(Number(e.target.value))}
             aria-label={`Volume of ${label}`}
-            className="w-24 accent-accent"
+            // Phones set the volume with their buttons; iOS ignores it here anyway.
+            className="hidden w-24 accent-accent pointer-fine:block"
           />
         )}
         <span className="flex-1 truncate px-1 text-xs font-semibold">{stream.user.displayName}</span>
@@ -167,6 +262,11 @@ export function Player({ stream, session, muted, volume, paused, compact, badge,
             </option>
             <option value="low">Low</option>
           </select>
+        )}
+        {!compact && (
+          <Control label={stats ? 'Hide stats for nerds' : 'Stats for nerds'} onClick={() => setStats(!stats)}>
+            <Activity className={iconSize} />
+          </Control>
         )}
         {!compact && (
           <Control label={fullscreen ? 'Exit fullscreen' : 'Fullscreen'} onClick={toggleFullscreen}>
@@ -187,4 +287,11 @@ function Control({ label, onClick, children }: { label: string; onClick: () => v
       {children}
     </button>
   );
+}
+
+/** Phones turn to landscape for a wide fullscreen video, where the browser allows locking it (Android). */
+function lockLandscape(v: HTMLVideoElement) {
+  if (!window.matchMedia?.('(pointer: coarse)').matches || v.videoWidth < v.videoHeight) return;
+  const orientation = screen.orientation as ScreenOrientation & { lock?: (o: string) => Promise<void> };
+  void orientation?.lock?.('landscape').catch(() => undefined);
 }

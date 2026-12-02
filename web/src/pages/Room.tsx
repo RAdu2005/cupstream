@@ -13,6 +13,7 @@ import { DiscordJoinPrompt, discordRefusals } from '@/components/discord/Discord
 import { DiscordRoomHeading } from '@/components/discord/DiscordRoomHeading';
 import { StreamMovedNotice } from '@/components/discord/StreamMovedNotice';
 import { PresenceList } from '@/components/PresenceList';
+import { RoomQrButton } from '@/components/RoomQr';
 import { RoomStreams } from '@/components/RoomStreams';
 import { Button, Card } from '@/components/ui';
 import { visibilityLabel } from '@/lib/labels';
@@ -57,6 +58,7 @@ export function Room() {
               <WifiOff className="size-3.5" aria-hidden /> Reconnecting…
             </span>
           )}
+          <RoomQrButton room={data} />
           {data.permissions.stream && <ObsHint slug={data.slug} />}
           {isOwner && <ManageRoom slug={data.slug} />}
         </div>
