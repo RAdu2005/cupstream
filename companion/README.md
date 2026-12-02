@@ -46,9 +46,12 @@ On Windows, the installer ships its own trimmed GStreamer runtime; build it befo
 
 ```powershell
 cargo build --bin cupstream-cli
-scripts\gstreamer-bundle.ps1 -GstRoot C:\gstreamer -Exe target\debug\cupstream-cli.exe -Out app\src-tauri\gstreamer
+scripts\gstreamer-patched-plugins.ps1 -Version 1.28.8 -Out gstreamer-patched
+scripts\gstreamer-bundle.ps1 -GstRoot C:\gstreamer -Exe target\debug\cupstream-cli.exe -Out app\src-tauri\gstreamer -Patched gstreamer-patched
 cd app; npx tauri build --bundles nsis --config src-tauri/gstreamer-bundle.conf.json
 ```
+
+One plugin ships patched: `gstreamer-patched-plugins.ps1` downloads the gst-plugins-bad release of the installed GStreamer's version (its checksum is pinned in the script), applies `scripts/gstreamer-patches/*.patch` and builds only the `d3d11` plugin with meson (about two minutes; it needs Python 3, the MSVC build tools and the installation's development files). The patch lets Windows.Graphics.Capture deliver a frame every 8 ms instead of its default 16.7 ms, rounded up to whole refreshes, which held the capture at about 55 frames a second on a 165 Hz screen and 48 on a 144 Hz one. CI caches the built plugin by GStreamer version and the hash of the patches and the script, so it is only built again when one of them changes. Moving to another GStreamer version means adding its tarball's checksum to the script and checking that the patches still apply.
 
 The script copies the plugins in `scripts/gstreamer-plugins.txt` and, following their imports with `dumpbin`, exactly the DLLs they and the app need. `gstreamer-bundle.conf.json`, passed only to that build (so other builds don't need the bundle), installs the DLLs next to `cupstream-app.exe` and the plugins in `gstreamer-1.0\`. At startup, `cupstream_media::use_bundled_gstreamer()` points GStreamer at that directory only, with its own registry in `%LOCALAPPDATA%\CupStream`, so a GStreamer installed system-wide is ignored (a full one also hangs while scanning its plugins). Windows looks for DLLs in the program's directory first, so a GStreamer on `PATH` cannot be loaded instead. `cupstream-cli check` lists the elements the app uses and fails if one is missing; copied into the installation directory, it tests the bundle. A new element needs its plugin added to the list.
 
