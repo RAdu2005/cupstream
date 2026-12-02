@@ -25,8 +25,11 @@ pub enum Upload {
     System,
     /// vapostproc into VA memory (VA-API).
     Va,
-    /// cudaupload and cudaconvertscale (NVENC on Linux).
-    Cuda,
+    /// glupload and OpenGL conversion (NVENC on Linux). Not cudaupload and
+    /// cudaconvertscale: GStreamer has cudaconvertscale only where the CUDA
+    /// toolkit's runtime compiler (libnvrtc) is installed, which the driver
+    /// alone does not provide. nvh264enc takes GL memory directly.
+    Gl,
     /// d3d11upload and d3d11convert (Windows hardware encoders).
     D3d11,
 }
@@ -63,7 +66,7 @@ const fn c(
 /// mode (GStreamer 1.28, SVT-AV1 4.2).
 #[cfg(target_os = "linux")]
 pub const CANDIDATES: &[Candidate] = &[
-    c("nvh264enc", "NVENC", Codec::H264, true, Upload::Cuda),
+    c("nvh264enc", "NVENC", Codec::H264, true, Upload::Gl),
     c("vah264enc", "VA-API", Codec::H264, true, Upload::Va),
     c(
         "vah264lpenc",
@@ -80,7 +83,7 @@ pub const CANDIDATES: &[Candidate] = &[
         false,
         Upload::System,
     ),
-    c("nvav1enc", "NVENC", Codec::Av1, true, Upload::Cuda),
+    c("nvav1enc", "NVENC", Codec::Av1, true, Upload::Gl),
     c("vaav1enc", "VA-API", Codec::Av1, true, Upload::Va),
     c(
         "vaav1lpenc",
@@ -184,8 +187,9 @@ impl Candidate {
             Upload::Va => format!(
                 "vapostproc add-borders=true ! capsfilter name=size caps=\"video/x-raw(memory:VAMemory),format=NV12{size}\""
             ),
-            Upload::Cuda => format!(
-                "cudaupload ! cudaconvertscale ! capsfilter name=size caps=\"video/x-raw(memory:CUDAMemory),format=NV12{size}\""
+            // glcolorscale scales only RGB, hence a conversion on each side.
+            Upload::Gl => format!(
+                "glupload ! glcolorconvert ! glcolorscale ! glcolorconvert ! capsfilter name=size caps=\"video/x-raw(memory:GLMemory),format=NV12{size}\""
             ),
             Upload::D3d11 => format!(
                 "d3d11upload ! d3d11convert ! capsfilter name=size caps=\"video/x-raw(memory:D3D11Memory),format=NV12{size}\""
@@ -197,7 +201,7 @@ impl Candidate {
     /// itself (see `capture::open`): encoders that take frames in system
     /// memory get them in shared memory.
     pub fn copies_from_capture(&self) -> bool {
-        matches!(self.upload, Upload::System | Upload::Cuda)
+        matches!(self.upload, Upload::System | Upload::Gl)
     }
 
     /// The memory the capture should deliver frames in for this encoder:
@@ -210,7 +214,7 @@ impl Candidate {
             Upload::D3d11 => "video/x-raw(memory:D3D11Memory); video/x-raw"
                 .parse()
                 .expect("valid caps"),
-            Upload::System | Upload::Cuda => "video/x-raw".parse().expect("valid caps"),
+            Upload::System | Upload::Gl => "video/x-raw".parse().expect("valid caps"),
         }
     }
 
