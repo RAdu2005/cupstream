@@ -157,6 +157,57 @@ fn rate_filter(fps: u32) -> String {
     format!("capsfilter name=rate caps=\"video/x-raw(ANY),framerate={fps}/1\"")
 }
 
+/// After a WGC capture: sends a frame at the frame rate the capture
+/// negotiated, the last one again when none came. d3d11screencapturesrc
+/// takes a frame from Windows.Graphics.Capture only when the picture
+/// changed, so a still window gives about one a second, or none for as
+/// long as nothing changes: the stream cannot start (whipclientsink waits
+/// for a keyframe, and the first frames went before it was ready), and a
+/// viewer who joins waits for something to change, since a keyframe
+/// request is answered with the next frame. A live aggregator outputs at
+/// its frame rate whether or not a new frame came, keeping the last one,
+/// and d3d11compositor does so on the GPU. It starts with the first frame
+/// (`ignore-inactive-pads`), and its output keeps the capture's size (see
+/// `follow_input_size`).
+#[cfg(windows)]
+const REPEAT_FRAMES: &str =
+    "d3d11compositor name=repeat ignore-inactive-pads=true ! capsfilter name=follow";
+
+/// Keeps the size of REPEAT_FRAMES' output that of its input. Left to
+/// itself the compositor takes the size the stream asks for downstream
+/// (`height=1080`, any width), squashing the picture, and the stream's
+/// encoded size is fixed from the first frame's.
+#[cfg(windows)]
+fn follow_input_size(bin: gst::Bin) -> gst::Bin {
+    let (Some(repeat), Some(follow)) = (bin.by_name("repeat"), bin.by_name("follow")) else {
+        return bin;
+    };
+    let follow = follow.downgrade();
+    for pad in repeat.sink_pads() {
+        let follow = follow.clone();
+        pad.add_probe(gst::PadProbeType::EVENT_DOWNSTREAM, move |_, info| {
+            if let Some(gst::PadProbeData::Event(ev)) = &info.data
+                && let gst::EventView::Caps(c) = ev.view()
+                && let Some(s) = c.caps().structure(0)
+                && let (Ok(w), Ok(h)) = (s.get::<i32>("width"), s.get::<i32>("height"))
+                && let Some(follow) = follow.upgrade()
+            {
+                let caps = gst::Caps::builder_full_with_any_features()
+                    .structure(
+                        gst::Structure::builder("video/x-raw")
+                            .field("width", w)
+                            .field("height", h)
+                            .build(),
+                    )
+                    .build();
+                follow.set_property("caps", caps);
+            }
+            gst::PadProbeReturn::Ok
+        });
+    }
+    bin
+}
+
 /// Drops frames that come sooner after the last one kept than `fps`
 /// allows, by their timestamps. Screen sources deliver frames when
 /// something changes, sometimes faster than the stream's frame rate. This
@@ -231,20 +282,25 @@ async fn open_source(source: &VideoSource, fps: u32, copy: bool) -> anyhow::Resu
             ))?))
         }
         #[cfg(windows)]
-        VideoSource::Monitor(i) => Ok(Capture::plain(bin_from(&format!(
-            "d3d11screencapturesrc capture-api=wgc show-cursor=true monitor-index={i} ! {} ! {tail}",
-            rate_filter(fps)
-        ))?)),
+        VideoSource::Monitor(i) => Ok(Capture::plain(follow_input_size(bin_from(&format!(
+            "d3d11screencapturesrc capture-api=wgc show-cursor=true monitor-index={i} ! {} ! {} ! {tail}",
+            rate_filter(fps),
+            REPEAT_FRAMES
+        ))?))),
         #[cfg(windows)]
-        VideoSource::MonitorHandle(h) => Ok(Capture::plain(bin_from(&format!(
-            "d3d11screencapturesrc capture-api=wgc show-cursor=true monitor-handle={h} ! {} ! {tail}",
-            rate_filter(fps)
-        ))?)),
+        VideoSource::MonitorHandle(h) => {
+            Ok(Capture::plain(follow_input_size(bin_from(&format!(
+                "d3d11screencapturesrc capture-api=wgc show-cursor=true monitor-handle={h} ! {} ! {} ! {tail}",
+                rate_filter(fps),
+                REPEAT_FRAMES
+            ))?)))
+        }
         #[cfg(windows)]
-        VideoSource::Window(hwnd) => Ok(Capture::plain(bin_from(&format!(
-            "d3d11screencapturesrc capture-api=wgc show-cursor=true window-handle={hwnd} ! {} ! {tail}",
-            rate_filter(fps)
-        ))?)),
+        VideoSource::Window(hwnd) => Ok(Capture::plain(follow_input_size(bin_from(&format!(
+            "d3d11screencapturesrc capture-api=wgc show-cursor=true window-handle={hwnd} ! {} ! {} ! {tail}",
+            rate_filter(fps),
+            REPEAT_FRAMES
+        ))?))),
     }
 }
 
