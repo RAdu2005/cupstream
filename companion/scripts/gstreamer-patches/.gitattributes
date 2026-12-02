@@ -1,0 +1,3 @@
+# The patches apply to GStreamer's sources as released (LF): keep them LF on
+# every checkout, including Windows runners that convert text to CRLF.
+*.patch text eol=lf
