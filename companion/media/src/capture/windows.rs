@@ -6,17 +6,10 @@ use anyhow::{Context, anyhow};
 use gst::prelude::*;
 use serde::Serialize;
 use std::time::Duration;
-use windows_sys::Win32::Devices::Display::{
-    DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO, DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
-    DISPLAYCONFIG_DEVICE_INFO_HEADER, DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO,
-    DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_PATH_INFO, DISPLAYCONFIG_SOURCE_DEVICE_NAME,
-    DisplayConfigGetDeviceInfo, GetDisplayConfigBufferSizes, QDC_ONLY_ACTIVE_PATHS,
-    QueryDisplayConfig,
-};
-use windows_sys::Win32::Foundation::{ERROR_SUCCESS, HWND, LPARAM, RECT, TRUE};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, RECT, TRUE};
 use windows_sys::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 use windows_sys::Win32::Graphics::Gdi::{
-    EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO, MONITORINFOEXW,
+    EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GW_OWNER, GWL_EXSTYLE, GetClassNameW, GetWindow, GetWindowLongW, GetWindowRect,
@@ -101,102 +94,6 @@ unsafe extern "system" fn on_monitor(
             primary: info.dwFlags & MONITORINFOF_PRIMARY != 0,
         });
     }
-    TRUE
-}
-
-/// Whether Windows composes this monitor in advanced colour: HDR, or wide
-/// colour on an SDR screen with automatic colour management. Desktop
-/// Duplication, as d3d11screencapturesrc uses it (`DuplicateOutput` into
-/// 8-bit BGRA), then gets a copy that Windows clips rather than tone-maps:
-/// greys and skin tones come out far too bright, and everything brighter
-/// than SDR white turns white. WGC frames are converted properly.
-pub(crate) fn advanced_color(monitor: HMONITOR) -> bool {
-    // SAFETY: plain queries into structures sized for them; the arrays
-    // are as long as GetDisplayConfigBufferSizes says, and QueryDisplayConfig
-    // is told so.
-    unsafe {
-        let mut info: MONITORINFOEXW = std::mem::zeroed();
-        info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
-        if GetMonitorInfoW(monitor, &mut info as *mut _ as *mut MONITORINFO) == 0 {
-            return false;
-        }
-        let (mut paths_len, mut modes_len) = (0u32, 0u32);
-        if GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut paths_len, &mut modes_len)
-            != ERROR_SUCCESS
-        {
-            return false;
-        }
-        let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); paths_len as usize];
-        let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); modes_len as usize];
-        if QueryDisplayConfig(
-            QDC_ONLY_ACTIVE_PATHS,
-            &mut paths_len,
-            paths.as_mut_ptr(),
-            &mut modes_len,
-            modes.as_mut_ptr(),
-            std::ptr::null_mut(),
-        ) != ERROR_SUCCESS
-        {
-            return false;
-        }
-        paths.truncate(paths_len as usize);
-        paths.iter().any(|path| {
-            let mut source = DISPLAYCONFIG_SOURCE_DEVICE_NAME {
-                header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
-                    r#type: DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
-                    size: std::mem::size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() as u32,
-                    adapterId: path.sourceInfo.adapterId,
-                    id: path.sourceInfo.id,
-                },
-                ..Default::default()
-            };
-            if DisplayConfigGetDeviceInfo(&mut source.header) != 0
-                || source.viewGdiDeviceName != info.szDevice
-            {
-                return false;
-            }
-            let mut color = DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO {
-                header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
-                    r#type: DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO,
-                    size: std::mem::size_of::<DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO>() as u32,
-                    adapterId: path.targetInfo.adapterId,
-                    id: path.targetInfo.id,
-                },
-                ..Default::default()
-            };
-            // Bit 1 of the value is advancedColorEnabled.
-            DisplayConfigGetDeviceInfo(&mut color.header) == 0 && color.Anonymous.value & 0b10 != 0
-        })
-    }
-}
-
-/// Whether any monitor is composed in advanced colour (see
-/// `advanced_color`), for a screen given by index, which says nothing of
-/// which monitor it is.
-pub(crate) fn any_advanced_color() -> bool {
-    let mut any = false;
-    // SAFETY: the callback only runs during the call and gets a pointer
-    // to `any`, which outlives it.
-    unsafe {
-        EnumDisplayMonitors(
-            std::ptr::null_mut(),
-            std::ptr::null(),
-            Some(on_monitor_color),
-            &mut any as *mut _ as LPARAM,
-        );
-    }
-    any
-}
-
-unsafe extern "system" fn on_monitor_color(
-    monitor: HMONITOR,
-    _: HDC,
-    _: *mut RECT,
-    data: LPARAM,
-) -> BOOL {
-    // SAFETY: `data` is the bool that `any_advanced_color` passed.
-    let any = unsafe { &mut *(data as *mut bool) };
-    *any |= advanced_color(monitor);
     TRUE
 }
 
