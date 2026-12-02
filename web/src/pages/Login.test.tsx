@@ -41,6 +41,22 @@ test('development login signs in and returns home', async () => {
   expect(await screen.findByText('Welcome, alice')).toBeInTheDocument();
 });
 
+test('signed-out visitors sign in on the landing page', async () => {
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async (url: string) =>
+      url === '/api/me' ? json(401, { error: 'sign in required' }) : json(200, { providers: ['google', 'discord'] }),
+    ),
+  );
+  renderAt('/');
+  expect(await screen.findByRole('heading', { level: 1, name: 'Go live for your friends' })).toBeInTheDocument();
+  const google = await screen.findByRole('link', { name: 'Continue with Google' });
+  expect(google).toHaveAttribute('href', '/api/auth/google/start?next=%2F');
+  expect(screen.getByRole('link', { name: 'Continue with Discord' })).toBeInTheDocument();
+  // The header's button would lead to this same page.
+  expect(screen.queryByRole('button', { name: 'Sign in' })).not.toBeInTheDocument();
+});
+
 test('offers the configured providers and shows OAuth errors', async () => {
   vi.stubGlobal(
     'fetch',
@@ -53,6 +69,7 @@ test('offers the configured providers and shows OAuth errors', async () => {
   expect(discord).toHaveAttribute('href', '/api/auth/discord/start?next=%2Fr%2Fabc');
   expect(screen.getByRole('link', { name: 'Continue with Google' })).toBeInTheDocument();
   expect(screen.getByText('Sign-in was cancelled.')).toBeInTheDocument();
+  expect(screen.getByRole('heading', { name: 'Sign in to continue' })).toBeInTheDocument();
   expect(screen.queryByText('Development login')).not.toBeInTheDocument();
 });
 

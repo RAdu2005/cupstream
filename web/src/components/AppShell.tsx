@@ -1,5 +1,5 @@
 import { CupSoda, LogOut, Settings, ShieldCheck, Users } from 'lucide-react';
-import { Link, Outlet, useNavigate } from 'react-router';
+import { Link, Outlet, useLocation, useNavigate } from 'react-router';
 import { useIsAdmin } from '@/api/admin';
 import { useLogout, useMe } from '@/api/auth';
 import { useFriends } from '@/api/friends';
@@ -39,10 +39,13 @@ function UserMenu() {
   const { data: user, isPending } = useMe();
   const logout = useLogout();
   const navigate = useNavigate();
+  const { pathname } = useLocation();
   const admin = useIsAdmin();
 
   if (isPending) return null;
   if (!user) {
+    // The landing page is the sign-in page.
+    if (pathname === '/' || pathname === '/login') return null;
     return (
       <Button variant="secondary" onClick={() => navigate(`/login?next=${encodeURIComponent(window.location.pathname)}`)}>
         Sign in

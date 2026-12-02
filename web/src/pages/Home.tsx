@@ -6,27 +6,16 @@ import { useHome } from '@/api/home';
 import type { HomeRoom, User } from '@/api/types.gen';
 import { DiscordVoiceCard } from '@/components/discord/DiscordVoiceCard';
 import { Button, Card } from '@/components/ui';
+import { Login } from './Login';
 
 export function Home() {
   const { data: user, isPending } = useMe();
   if (isPending) return null;
+  if (!user) return <Login />;
 
   return (
     <div className="mx-auto w-full max-w-3xl space-y-6 p-4 sm:p-8">
-      {user ? (
-        <SignedIn user={user} />
-      ) : (
-        <div className="space-y-2">
-          <h1 className="text-3xl font-bold">Stream with your friends</h1>
-          <p className="text-muted">
-            Low-latency screen sharing for your Discord voice channels and your own rooms.{' '}
-            <Link to="/login" className="font-semibold text-accent hover:underline">
-              Sign in
-            </Link>{' '}
-            to get started.
-          </p>
-        </div>
-      )}
+      <SignedIn user={user} />
     </div>
   );
 }
