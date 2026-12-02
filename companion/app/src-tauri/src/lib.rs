@@ -657,8 +657,10 @@ impl Core {
     }
 
     /// After the connection dropped: publishes again to the same stream
-    /// (its WHIP URL and token stay valid), a few times with backoff,
-    /// while the user does not stop.
+    /// (its WHIP URL and token stay valid while the server waits for the
+    /// publisher to come back), a few times with backoff, while the user
+    /// does not stop. An attempt counts once the server receives the
+    /// stream.
     async fn reconnect(self: &Arc<Self>, generation: u64, error: String) -> bool {
         tracing::warn!("the stream failed ({error}); reconnecting");
         let dest = {
@@ -666,7 +668,8 @@ impl Core {
             let Some(live) = live.as_ref().filter(|l| l.generation == generation) else {
                 return false;
             };
-            live.publisher.stop();
+            // A WHIP DELETE would end the stream.
+            live.publisher.stop_without_ending();
             live.dest.clone()
         };
         self.update_status(|s| {
@@ -679,9 +682,11 @@ impl Core {
             // What is shared now: it may have changed since the last try.
             let source = self.live.lock().unwrap().as_ref().map(|l| l.source.clone());
             let Some(source) = source else { return false };
-            let attempt =
-                async { publish(self.prepare(&settings, &source).await?.0, &settings, &dest) }
-                    .await;
+            let attempt = async {
+                let p = publish(self.prepare(&settings, &source).await?.0, &settings, &dest)?;
+                connected(p).await
+            }
+            .await;
             let mut guard = self.live.lock().unwrap();
             let Some(live) = guard.as_mut().filter(|l| l.generation == generation) else {
                 // Stopped meanwhile.
@@ -882,6 +887,25 @@ impl Core {
         } else {
             self.show_window();
         }
+    }
+}
+
+/// Waits until the server receives a new publisher's stream. Failing,
+/// the publisher stops without ending the stream, to try again.
+async fn connected(p: publish::Publisher) -> anyhow::Result<publish::Publisher> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let failed = match p.poll_connected() {
+            Some(Ok(())) => return Ok(p),
+            Some(Err(e)) => e,
+            None if tokio::time::Instant::now() >= deadline => "the server received nothing".into(),
+            None => {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                continue;
+            }
+        };
+        p.stop_without_ending();
+        anyhow::bail!(failed);
     }
 }
 

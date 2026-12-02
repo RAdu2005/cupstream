@@ -17,7 +17,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::encoder::{self, Candidate, Codec, Profile};
-use crate::publish::{Endpoint, fit_size, keep_caps_stable, keyframes_until_connected, lock_size};
+use crate::publish::{
+    Endpoint, fit_size, keep_caps_stable, keyframes_until_connected, lock_size, watch_session,
+};
 
 /// Attempts after a failure before giving up on the low-quality version.
 const MAX_ATTEMPTS: u32 = 5;
@@ -238,6 +240,8 @@ impl LowCtl {
         signaller.set_property("auth-token", &s.endpoint.token);
         sink.set_property_from_str("congestion-control", "disabled");
         sink.set_property("stun-server", None::<String>);
+        // Its session ending is an error of the branch, which retries it.
+        let _ = watch_session(&sink);
 
         let mut elements: Vec<gst::Element> = vec![
             video.clone().upcast(),
