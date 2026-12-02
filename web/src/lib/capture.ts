@@ -44,7 +44,10 @@ const autoBitrate: Record<Resolution, Record<FrameRate, number>> = {
 /** Opus, in bits per second; stereo at this rate carries music well. */
 export const AUDIO_BITRATE = 128_000;
 
-export function maxBitrateOf(s: CaptureSettings) {
+/** The video size and rate the encoder is asked for. */
+export type EncodeTarget = Pick<CaptureSettings, 'resolution' | 'frameRate' | 'maxBitrate'>;
+
+export function maxBitrateOf(s: EncodeTarget) {
   return s.maxBitrate > 0 ? s.maxBitrate : autoBitrate[s.resolution][s.frameRate];
 }
 
@@ -158,6 +161,49 @@ export function sendableCodecs(): Codec[] {
   if (mimes.has('video/h264')) out.push('h264');
   if (mimes.has('video/av1')) out.push('av1');
   return out;
+}
+
+/** How the browser would encode a codec at some settings; null where it does not say. */
+export type Encoder = { gpu: boolean | null; heavy: boolean | null };
+
+/** H.264 on the CPU is heavy past 1080p at 30 frames a second. */
+const LIGHT_CPU_PIXEL_RATE = 1920 * 1080 * 30;
+
+/**
+ * Whether the browser would encode the codec on the GPU, from Media
+ * Capabilities: getCapabilities lists software encoders too, such as the AV1
+ * one Chrome and Firefox ship, so a listed codec may still run on the CPU.
+ */
+export async function probeEncoder(codec: Codec, s: EncodeTarget): Promise<Encoder> {
+  const r = resolutions[s.resolution];
+  let gpu: boolean | null = null;
+  try {
+    const info = await navigator.mediaCapabilities.encodingInfo({
+      type: 'webrtc',
+      video: {
+        contentType: codec === 'av1' ? 'video/AV1' : 'video/H264',
+        width: r.width,
+        height: r.height,
+        framerate: s.frameRate,
+        bitrate: maxBitrateOf(s),
+      },
+    });
+    // powerEfficient is how the browser says the encoder is hardware.
+    if (info.supported) gpu = info.powerEfficient;
+  } catch {
+    // Not supported for WebRTC in this browser.
+  }
+  if (gpu === null) return { gpu, heavy: null };
+  return { gpu, heavy: !gpu && (codec === 'av1' || r.width * r.height * s.frameRate > LIGHT_CPU_PIXEL_RATE) };
+}
+
+/** A codec choice, compactly: "AV1 (CPU, heavy, better quality)". */
+export function codecOption(codec: Codec, enc: Encoder | undefined) {
+  const parts: string[] = [];
+  if (enc?.gpu != null) parts.push(enc.gpu ? 'GPU' : 'CPU');
+  if (enc?.heavy != null) parts.push(enc.heavy ? 'heavy' : 'light');
+  parts.push(codec === 'av1' ? 'better quality' : 'better compatibility');
+  return `${codecLabel[codec]} (${parts.join(', ')})`;
 }
 
 /** The codec to send: the chosen one if possible, otherwise the other. */

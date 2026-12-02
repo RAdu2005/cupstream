@@ -14,17 +14,20 @@ import {
   captureScreen,
   captureWarnings,
   codecLabel,
+  codecOption,
   describeCapture,
   listAudioDevices,
   loadSettings,
   maxBitrateOf,
   pickCodec,
+  probeEncoder,
   resolutions,
   saveSettings,
   sendableCodecs,
   type AudioDevice,
   type CaptureSettings,
   type Codec,
+  type Encoder,
   type Resolution,
   type Warning,
 } from '@/lib/capture';
@@ -137,6 +140,22 @@ function BrowserOption({ state }: { state: BroadcastState }) {
   );
 }
 
+/** Where the browser would encode each codec at these settings, once it has said. */
+function useEncoders(codecs: Codec[], { resolution, frameRate, maxBitrate }: CaptureSettings) {
+  const [encoders, setEncoders] = useState<Partial<Record<Codec, Encoder>>>({});
+  useEffect(() => {
+    let current = true;
+    const target = { resolution, frameRate, maxBitrate };
+    void Promise.all(codecs.map(async (c) => [c, await probeEncoder(c, target)] as const)).then((got) => {
+      if (current) setEncoders(Object.fromEntries(got));
+    });
+    return () => {
+      current = false;
+    };
+  }, [codecs, resolution, frameRate, maxBitrate]);
+  return encoders;
+}
+
 const AUDIO_SCREEN = 'screen';
 const AUDIO_NONE = 'none';
 
@@ -151,6 +170,7 @@ function BrowserSetup({ error }: { error?: string }) {
   const currentRoom = useCurrentRoom();
   const codecs = useState(sendableCodecs)[0];
   const codec = pickCodec(settings.codec, codecs);
+  const encoders = useEncoders(codecs, settings);
   const handedOver = useRef(false);
 
   const update = (patch: Partial<CaptureSettings>) => {
@@ -273,8 +293,7 @@ function BrowserSetup({ error }: { error?: string }) {
           <select className={selectClass} value={settings.codec} onChange={(e) => update({ codec: e.target.value as Codec })}>
             {(['h264', 'av1'] as const).map((c) => (
               <option key={c} value={c} disabled={!codecs.includes(c)}>
-                {codecLabel[c]}
-                {c === 'h264' ? ' (every viewer can play it)' : ' (sharper, needs a recent device to watch)'}
+                {codecOption(c, encoders[c])}
                 {!codecs.includes(c) && ' – not in this browser'}
               </option>
             ))}
