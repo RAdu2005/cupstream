@@ -119,10 +119,23 @@ impl Publisher {
         let frames = if cfg!(windows) {
             None
         } else {
+            // Frames cross from the capture's pipeline as GL textures.
+            #[cfg(target_os = "linux")]
+            let contexts = if encoder_info.shares_gl() {
+                crate::gl::shared_contexts()?
+            } else {
+                vec![]
+            };
+            #[cfg(not(target_os = "linux"))]
+            let contexts = vec![];
+            for c in &contexts {
+                pipeline.set_context(c);
+            }
             Some(FrameClock::new(
                 &capture.bin,
                 encoder_info.capture_copy_description(),
                 encoder_info.capture_caps(),
+                contexts,
                 video.fps,
                 pipeline.bus().expect("pipelines have a bus"),
             )?)
@@ -592,21 +605,26 @@ mod tests {
         assert_eq!(output_size(1, 1, None), (2, 2));
     }
 
-    /// An odd-sized (1707x1067) source through the capture tail, the
-    /// converter and the encoder, as the publisher links them: the encoded
-    /// size, or the error.
-    fn encode(cand: &'static Candidate, height: Option<u32>) -> anyhow::Result<(i32, i32)> {
+    /// A source of the given size through the capture tail, the converter
+    /// and the encoder, as the publisher links them, encoded at each height
+    /// in turn, changed while encoding as `set_video` does: the encoded
+    /// sizes, or the error.
+    fn encode(
+        cand: &'static Candidate,
+        (src_width, src_height): (u32, u32),
+        heights: &[Option<u32>],
+    ) -> anyhow::Result<Vec<(i32, i32)>> {
         crate::init()?;
         let pipeline = gst::Pipeline::new();
         let src = gst::parse::bin_from_description(
             &format!(
                 "appsrc name=src is-live=true format=time \
-                 caps=video/x-raw,format=BGRx,width=1707,height=1067,framerate=30/1 ! {}",
+                 caps=video/x-raw,format=BGRx,width={src_width},height={src_height},framerate=30/1 ! {}",
                 crate::capture::capture_tail()
             ),
             true,
         )?;
-        let upload = gst::parse::bin_from_description(&cand.upload_description(height), true)?;
+        let upload = gst::parse::bin_from_description(&cand.upload_description(heights[0]), true)?;
         let enc = cand.make(&encoder::Settings {
             bitrate_kbps: 2000,
             fps: 30,
@@ -633,11 +651,9 @@ mod tests {
             &parse,
             &sink,
         ])?;
-        lock_size(
-            &upload.static_pad("sink").unwrap(),
-            upload.by_name("size").unwrap(),
-            height,
-        );
+        let input = upload.static_pad("sink").unwrap();
+        let size = upload.by_name("size").unwrap();
+        lock_size(&input, size.clone(), heights[0]);
 
         let appsrc = src
             .by_name("src")
@@ -645,32 +661,52 @@ mod tests {
             .downcast::<gst_app::AppSrc>()
             .unwrap();
         let appsink = sink.downcast::<gst_app::AppSink>().unwrap();
+        let bus = pipeline.bus().unwrap();
         pipeline.set_state(gst::State::Playing)?;
-        for i in 0..10u64 {
-            let mut buf = gst::Buffer::with_size(1707 * 1067 * 4)?;
-            buf.get_mut()
-                .unwrap()
-                .set_pts(gst::ClockTime::from_mseconds(i * 33));
-            let _ = appsrc.push_buffer(buf);
-        }
-        let sample = appsink.try_pull_sample(gst::ClockTime::from_seconds(10));
-        let error = pipeline
-            .bus()
-            .unwrap()
-            .pop_filtered(&[gst::MessageType::Error]);
+        let mut pts = 0u64;
+        let mut sizes: Vec<(i32, i32)> = vec![];
+        let result = (|| {
+            for (n, height) in heights.iter().enumerate() {
+                if n > 0 {
+                    let caps = input.current_caps().unwrap();
+                    fit_size(&size, &caps, *height);
+                }
+                // Frames until one comes out at a new size.
+                let mut got = None;
+                for _ in 0..30 {
+                    let mut buf = gst::Buffer::with_size((src_width * src_height * 4) as usize)?;
+                    buf.get_mut()
+                        .unwrap()
+                        .set_pts(gst::ClockTime::from_mseconds(pts * 33));
+                    pts += 1;
+                    let _ = appsrc.push_buffer(buf);
+                    if let Some(msg) = bus.pop_filtered(&[gst::MessageType::Error])
+                        && let gst::MessageView::Error(e) = msg.view()
+                    {
+                        anyhow::bail!("{}", e.error());
+                    }
+                    let Some(sample) = appsink.try_pull_sample(gst::ClockTime::from_mseconds(500))
+                    else {
+                        continue;
+                    };
+                    let caps = sample.caps().unwrap();
+                    let st = caps.structure(0).unwrap();
+                    let dims = (st.get("width")?, st.get("height")?);
+                    if sizes.last() != Some(&dims) {
+                        got = Some(dims);
+                        break;
+                    }
+                }
+                match got {
+                    Some(dims) => sizes.push(dims),
+                    None if n == 0 => anyhow::bail!("no frame"),
+                    None => anyhow::bail!("still {:?} after changing to {height:?}", sizes.last()),
+                }
+            }
+            Ok(())
+        })();
         let _ = pipeline.set_state(gst::State::Null);
-        if let Some(msg) = error
-            && let gst::MessageView::Error(e) = msg.view()
-        {
-            anyhow::bail!("{}", e.error());
-        }
-        let caps = sample
-            .ok_or_else(|| anyhow::anyhow!("no frame"))?
-            .caps()
-            .unwrap()
-            .to_owned();
-        let st = caps.structure(0).unwrap();
-        Ok((st.get("width")?, st.get("height")?))
+        result.map(|()| sizes)
     }
 
     #[test]
@@ -687,10 +723,29 @@ mod tests {
                 (Some(720), (1152, 720)),
                 (Some(1080), (1706, 1066)),
             ] {
-                let got =
-                    encode(cand, height).unwrap_or_else(|e| panic!("{name} at {height:?}: {e:#}"));
-                assert_eq!(got, want, "{name} at {height:?}");
+                let got = encode(cand, (1707, 1067), &[height])
+                    .unwrap_or_else(|e| panic!("{name} at {height:?}: {e:#}"));
+                assert_eq!(got, [want], "{name} at {height:?}");
             }
+        }
+        assert!(tried > 0, "no H.264 encoder to test with");
+    }
+
+    /// Changing the quality while live: the converter scales to the new
+    /// size and the encoder follows, down and back up. From a source that
+    /// is encoded at its own size first, so the scaler starts unused.
+    #[test]
+    fn size_changes_while_encoding() {
+        crate::init().unwrap();
+        let mut tried = 0;
+        for name in ["x264enc", "openh264enc", "vah264enc", "nvh264enc"] {
+            let Some(cand) = Candidate::by_factory(name).filter(|c| c.probe().is_ok()) else {
+                continue;
+            };
+            tried += 1;
+            let got = encode(cand, (1920, 1080), &[None, Some(720), None])
+                .unwrap_or_else(|e| panic!("{name}: {e:#}"));
+            assert_eq!(got, [(1920, 1080), (1280, 720), (1920, 1080)], "{name}");
         }
         assert!(tried > 0, "no H.264 encoder to test with");
     }

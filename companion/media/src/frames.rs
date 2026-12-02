@@ -34,6 +34,8 @@ pub(crate) struct FrameClock {
     pub(crate) source: gst_app::AppSrc,
     copy: Option<String>,
     caps: gst::Caps,
+    /// Set on each capture pipeline (see `Candidate::shares_gl`).
+    contexts: Vec<gst::Context>,
     bus: gst::Bus,
     fps: Arc<AtomicU32>,
     stop: Arc<AtomicBool>,
@@ -47,10 +49,14 @@ fn capture_pipeline(
     capture_bin: &gst::Bin,
     copy: Option<&str>,
     caps: &gst::Caps,
+    contexts: &[gst::Context],
     bus: gst::Bus,
     forward: Arc<AtomicBool>,
 ) -> anyhow::Result<(gst::Pipeline, gst_app::AppSink)> {
     let capture = gst::Pipeline::with_name("cupstream-capture");
+    for c in contexts {
+        capture.set_context(c);
+    }
     let latest = gst_app::AppSink::builder()
         .name("latest")
         .caps(caps)
@@ -114,17 +120,20 @@ impl FrameClock {
     /// when given (see `Candidate::capture_copy_description`). `caps` are the
     /// memory the encoder takes (see `Candidate::capture_caps`), so the
     /// capture negotiates DMA-BUF or shared memory as it would feeding the
-    /// encoder directly. Errors of the capture are posted on `bus`, the
-    /// publishing pipeline's.
+    /// encoder directly. `contexts` are set on every capture pipeline (see
+    /// `Candidate::shares_gl`). Errors of the capture are posted on `bus`,
+    /// the publishing pipeline's.
     pub(crate) fn new(
         capture_bin: &gst::Bin,
         copy: Option<&str>,
         caps: gst::Caps,
+        contexts: Vec<gst::Context>,
         fps: u32,
         bus: gst::Bus,
     ) -> anyhow::Result<Self> {
         let forward = Arc::new(AtomicBool::new(true));
-        let (capture, latest) = capture_pipeline(capture_bin, copy, &caps, bus.clone(), forward)?;
+        let (capture, latest) =
+            capture_pipeline(capture_bin, copy, &caps, &contexts, bus.clone(), forward)?;
 
         let source = gst_app::AppSrc::builder()
             .name("frames")
@@ -144,6 +153,7 @@ impl FrameClock {
             source,
             copy: copy.map(str::to_owned),
             caps,
+            contexts,
             bus,
             fps: Arc::new(AtomicU32::new(fps.max(1))),
             stop: Arc::default(),
@@ -245,6 +255,7 @@ impl FrameClock {
             capture_bin,
             self.copy.as_deref(),
             &self.caps,
+            &self.contexts,
             self.bus.clone(),
             forward.clone(),
         )?;
@@ -302,6 +313,7 @@ mod tests {
             &capture_bin,
             None,
             "video/x-raw".parse().unwrap(),
+            vec![],
             60,
             publish.bus().unwrap(),
         )
@@ -363,6 +375,7 @@ mod tests {
             &test_source("width=64,height=64"),
             None,
             "video/x-raw".parse().unwrap(),
+            vec![],
             60,
             publish.bus().unwrap(),
         )
@@ -417,6 +430,92 @@ mod tests {
         assert!((20..=35).contains(&before), "{before} frames before");
         assert!((22..=35).contains(&after), "{after} frames after");
         assert!(widths.iter().skip_while(|&&w| w == 64).all(|&w| w == 128));
+    }
+
+    /// NVENC on Linux: frames cross from the capture's pipeline to the
+    /// publishing pipeline as GL textures, in a context the publishing
+    /// side's GL elements share, so they are not copied through system
+    /// memory. Skipped where OpenGL or GStreamer's GL plugin is missing.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn gl_frames_cross_on_the_gpu() {
+        use gst_gl::prelude::*;
+        crate::init().unwrap();
+        if ["glupload", "glcolorconvert", "glshader"]
+            .iter()
+            .any(|e| gst::ElementFactory::find(e).is_none())
+        {
+            return;
+        }
+        let Ok(contexts) = crate::gl::shared_contexts() else {
+            return;
+        };
+        let cand = crate::encoder::Candidate::by_factory("nvh264enc").unwrap();
+        let capture_bin = gst::parse::bin_from_description(
+            "videotestsrc is-live=true ! capsfilter caps=video/x-raw,format=BGRx,width=64,height=64,framerate=30/1",
+            true,
+        )
+        .unwrap();
+        let publish = gst::Pipeline::new();
+        for c in &contexts {
+            publish.set_context(c);
+        }
+        let frames = FrameClock::new(
+            &capture_bin,
+            cand.capture_copy_description(),
+            cand.capture_caps(),
+            contexts,
+            60,
+            publish.bus().unwrap(),
+        )
+        .unwrap();
+        let upload =
+            gst::parse::bin_from_description(&cand.upload_description(None), true).unwrap();
+        let sink = gst::ElementFactory::make("fakesink")
+            .property("sync", false)
+            .build()
+            .unwrap();
+        publish
+            .add_many([frames.source.upcast_ref(), upload.upcast_ref(), &sink])
+            .unwrap();
+        gst::Element::link_many([frames.source.upcast_ref(), upload.upcast_ref(), &sink]).unwrap();
+        // The GL context of the frames that arrive from the capture.
+        let arriving = Arc::new(Mutex::new(None::<gst_gl::GLContext>));
+        let a = arriving.clone();
+        upload
+            .static_pad("sink")
+            .unwrap()
+            .add_probe(gst::PadProbeType::BUFFER, move |_, info| {
+                if let Some(buffer) = info.buffer()
+                    && let Some(mem) = buffer
+                        .peek_memory(0)
+                        .downcast_memory_ref::<gst_gl::GLBaseMemory>()
+                {
+                    *a.lock().unwrap() = Some(mem.context().clone());
+                }
+                gst::PadProbeReturn::Ok
+            });
+
+        publish.set_state(gst::State::Playing).unwrap();
+        frames.start(&publish).unwrap();
+        std::thread::sleep(Duration::from_millis(500));
+        frames.stop();
+        let glupload = upload
+            .iterate_recurse()
+            .into_iter()
+            .flatten()
+            .find(|e| e.factory().is_some_and(|f| f.name() == "glupload"))
+            .unwrap();
+        let ours = glupload.property::<Option<gst_gl::GLContext>>("context");
+        let _ = publish.set_state(gst::State::Null);
+
+        let theirs = arriving
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("GL frames from the capture");
+        let ours = ours.expect("glupload's context");
+        assert!(ours.can_share(&theirs), "the pipelines do not share GL");
     }
 
     #[test]

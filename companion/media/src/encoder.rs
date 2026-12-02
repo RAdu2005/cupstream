@@ -25,8 +25,12 @@ pub enum Upload {
     System,
     /// vapostproc into VA memory (VA-API).
     Va,
-    /// cudaupload and cudaconvertscale (NVENC on Linux).
-    Cuda,
+    /// OpenGL conversion (NVENC on Linux): the capture copies each frame
+    /// into a GL texture, which the encoder takes directly. Not cudaupload
+    /// and cudaconvertscale: GStreamer has cudaconvertscale only where the
+    /// CUDA toolkit's runtime compiler (libnvrtc) is installed, which the
+    /// driver alone does not provide.
+    Gl,
     /// d3d11upload and d3d11convert (Windows hardware encoders).
     D3d11,
 }
@@ -63,7 +67,7 @@ const fn c(
 /// mode (GStreamer 1.28, SVT-AV1 4.2).
 #[cfg(target_os = "linux")]
 pub const CANDIDATES: &[Candidate] = &[
-    c("nvh264enc", "NVENC", Codec::H264, true, Upload::Cuda),
+    c("nvh264enc", "NVENC", Codec::H264, true, Upload::Gl),
     c("vah264enc", "VA-API", Codec::H264, true, Upload::Va),
     c(
         "vah264lpenc",
@@ -80,7 +84,7 @@ pub const CANDIDATES: &[Candidate] = &[
         false,
         Upload::System,
     ),
-    c("nvav1enc", "NVENC", Codec::Av1, true, Upload::Cuda),
+    c("nvav1enc", "NVENC", Codec::Av1, true, Upload::Gl),
     c("vaav1enc", "VA-API", Codec::Av1, true, Upload::Va),
     c(
         "vaav1lpenc",
@@ -164,8 +168,8 @@ impl Candidate {
     }
 
     /// The converter in front of the encoder, as a launch description,
-    /// scaled to `height` (keeping the aspect ratio) when given. Its last
-    /// element is the capsfilter "size".
+    /// scaled to `height` (keeping the aspect ratio) when given. Its
+    /// capsfilter "size" sets the size; the element in front of it scales.
     pub fn upload_description(&self, height: Option<u32>) -> String {
         // Square pixels: given only a height, scalers otherwise keep the
         // width and change the pixel aspect ratio, which WebRTC does not
@@ -184,8 +188,13 @@ impl Candidate {
             Upload::Va => format!(
                 "vapostproc add-borders=true ! capsfilter name=size caps=\"video/x-raw(memory:VAMemory),format=NV12{size}\""
             ),
-            Upload::Cuda => format!(
-                "cudaupload ! cudaconvertscale ! capsfilter name=size caps=\"video/x-raw(memory:CUDAMemory),format=NV12{size}\""
+            // The scaler is glshader with its default shader, which draws
+            // the frame at the size "size" asks for. Not glcolorscale: at
+            // the source's own size it passes frames through and then
+            // refuses another size while live (GStreamer 1.28). GL filters
+            // take RGBA, hence a conversion on each side.
+            Upload::Gl => format!(
+                "glupload ! glcolorconvert ! glshader ! capsfilter name=size caps=\"video/x-raw(memory:GLMemory),format=RGBA{size}\" ! glcolorconvert ! capsfilter caps=\"video/x-raw(memory:GLMemory),format=NV12\""
             ),
             Upload::D3d11 => format!(
                 "d3d11upload ! d3d11convert ! capsfilter name=size caps=\"video/x-raw(memory:D3D11Memory),format=NV12{size}\""
@@ -197,12 +206,19 @@ impl Candidate {
     /// itself (see `capture::open`): encoders that take frames in system
     /// memory get them in shared memory.
     pub fn copies_from_capture(&self) -> bool {
-        matches!(self.upload, Upload::System | Upload::Cuda)
+        matches!(self.upload, Upload::System)
     }
 
-    /// The memory the capture should deliver frames in for this encoder:
-    /// DMA-BUF for VA-API (after `capture_copy_description`), system
-    /// memory for the others. Fixed here because the capture runs in a
+    /// Whether the capture's pipeline and the publishing pipeline must
+    /// share an OpenGL display and context: frames cross between them as
+    /// GL textures.
+    pub fn shares_gl(&self) -> bool {
+        matches!(self.upload, Upload::Gl)
+    }
+
+    /// The memory the capture should deliver frames in for this encoder
+    /// (after `capture_copy_description`): DMA-BUF for VA-API, GL textures
+    /// for NVENC on Linux, system memory for the others. Fixed here because the capture runs in a
     /// pipeline of its own (see `frames`) and cannot see the encoder.
     pub fn capture_caps(&self) -> gst::Caps {
         match self.upload {
@@ -210,7 +226,8 @@ impl Candidate {
             Upload::D3d11 => "video/x-raw(memory:D3D11Memory); video/x-raw"
                 .parse()
                 .expect("valid caps"),
-            Upload::System | Upload::Cuda => "video/x-raw".parse().expect("valid caps"),
+            Upload::Gl => "video/x-raw(memory:GLMemory)".parse().expect("valid caps"),
+            Upload::System => "video/x-raw".parse().expect("valid caps"),
         }
     }
 
@@ -221,9 +238,19 @@ impl Candidate {
     /// 4). DMA-BUF rather than VA memory, because the publishing pipeline
     /// has a VA display of its own. vapostproc also makes the capture
     /// negotiate DMA-BUF, as it did feeding the encoder directly.
+    ///
+    /// For NVENC, glupload imports the compositor's DMA-BUF frame and
+    /// glshader draws it into a texture of its own (glcolorconvert alone
+    /// would pass an RGBA frame through, still the compositor's). The
+    /// texture stays on the GPU: NVIDIA's are tiled, which GStreamer does
+    /// not export as DMA-BUF, so it crosses as GL memory instead (see
+    /// `shares_gl`). Other sources (X11, the test source) are uploaded.
     pub fn capture_copy_description(&self) -> Option<&'static str> {
         match self.upload {
             Upload::Va => Some("vapostproc ! capsfilter caps=\"video/x-raw(memory:DMABuf)\""),
+            Upload::Gl => Some(
+                "glupload ! glcolorconvert ! glshader ! capsfilter caps=\"video/x-raw(memory:GLMemory),format=RGBA\"",
+            ),
             _ => None,
         }
     }
