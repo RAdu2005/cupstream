@@ -167,8 +167,8 @@ impl Candidate {
     }
 
     /// The converter in front of the encoder, as a launch description,
-    /// scaled to `height` (keeping the aspect ratio) when given. Its last
-    /// element is the capsfilter "size".
+    /// scaled to `height` (keeping the aspect ratio) when given. Its
+    /// capsfilter "size" sets the size; the element in front of it scales.
     pub fn upload_description(&self, height: Option<u32>) -> String {
         // Square pixels: given only a height, scalers otherwise keep the
         // width and change the pixel aspect ratio, which WebRTC does not
@@ -187,9 +187,13 @@ impl Candidate {
             Upload::Va => format!(
                 "vapostproc add-borders=true ! capsfilter name=size caps=\"video/x-raw(memory:VAMemory),format=NV12{size}\""
             ),
-            // glcolorscale scales only RGB, hence a conversion on each side.
+            // The scaler is glshader with its default shader, which draws
+            // the frame at the size "size" asks for. Not glcolorscale: at
+            // the source's own size it passes frames through and then
+            // refuses another size while live (GStreamer 1.28). GL filters
+            // take RGBA, hence a conversion on each side.
             Upload::Gl => format!(
-                "glupload ! glcolorconvert ! glcolorscale ! glcolorconvert ! capsfilter name=size caps=\"video/x-raw(memory:GLMemory),format=NV12{size}\""
+                "glupload ! glcolorconvert ! glshader ! capsfilter name=size caps=\"video/x-raw(memory:GLMemory),format=RGBA{size}\" ! glcolorconvert ! capsfilter caps=\"video/x-raw(memory:GLMemory),format=NV12\""
             ),
             Upload::D3d11 => format!(
                 "d3d11upload ! d3d11convert ! capsfilter name=size caps=\"video/x-raw(memory:D3D11Memory),format=NV12{size}\""
