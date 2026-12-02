@@ -1258,7 +1258,7 @@ mod tests {
     /// the bitrate. x264 and NVENC then deliver close to their bitrate
     /// (x264 about 97% at 60 fps and 80% at 30 here, NVENC 113% at both,
     /// against 36% and 18% for x264 with the capture's caps). OpenH264
-    /// overshoots on noise whatever its caps say.
+    /// drops most frames of noise whatever its caps say.
     #[test]
     fn encoders_get_the_stream_frame_rate() {
         crate::init().unwrap();

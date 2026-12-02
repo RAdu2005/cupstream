@@ -473,8 +473,14 @@ fn configure(enc: &gst::Element, s: &Settings) {
             set(enc, "key-int-max", &gop);
         }
         "openh264enc" => {
+            // Without frame skipping OpenH264 does not hold its bitrate on
+            // busy content (5 to 50 times it, more on noise); with it, it
+            // drops frames instead. Its screen mode then drops far more
+            // than its camera mode (8 against 16 to 29 fps at 720p30 and
+            // 1.2 Mbit/s), for no sharper text.
             set(enc, "rate-control", "bitrate");
-            set(enc, "usage-type", "screen");
+            set(enc, "enable-frame-skip", "true");
+            set(enc, "usage-type", "camera");
             set(enc, "complexity", "low");
             set(enc, "gop-size", &gop);
         }

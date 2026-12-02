@@ -88,13 +88,15 @@ pub(crate) struct LowCtl {
 
 /// Encoders for the low-quality version: the stream's own when it is a
 /// hardware H.264 encoder (a second session on the GPU costs the CPU
-/// nothing), then OpenH264 and x264, which are cheap at this size.
+/// nothing), then x264 and OpenH264, which are cheap at this size. x264
+/// first: it holds the bitrate on busy content, where OpenH264 sent 5 to
+/// 50 times its own (and now drops frames instead, see `encoder`).
 fn candidates(main: &'static Candidate) -> Vec<&'static Candidate> {
     let mut list = Vec::new();
     if main.hardware && main.codec == Codec::H264 {
         list.push(main);
     }
-    for name in ["openh264enc", "x264enc"] {
+    for name in ["x264enc", "openh264enc"] {
         if let Some(c) = Candidate::by_factory(name)
             && c.installed()
         {
@@ -466,6 +468,99 @@ mod tests {
         }
         let _ = pipeline.set_state(gst::State::Null);
         out
+    }
+
+    /// Encodes 4 seconds of `pattern` at 1920x1200 the way the low-quality
+    /// branch does (its converter, settings and caps), as fast as it can:
+    /// the kbit/s of the last 3 seconds, past the first keyframe.
+    fn low_kbps(cand: &Candidate, s: &LowSettings, pattern: &str) -> anyhow::Result<u32> {
+        let source = gst::parse::bin_from_description(
+            &format!(
+                "videotestsrc num-buffers={} {pattern} ! video/x-raw,width=1920,height=1200,framerate={}/1 ! {}",
+                4 * s.fps,
+                s.fps,
+                cand.upload_description(Some(s.height))
+            ),
+            true,
+        )?;
+        let enc = cand.make(&encoder::Settings {
+            bitrate_kbps: s.bitrate_kbps,
+            fps: s.fps,
+            keyframe_secs: 4,
+        })?;
+        let caps = gst::ElementFactory::make("capsfilter")
+            .property("caps", cand.output_caps(Profile::Compatible))
+            .build()?;
+        let out = gst::ElementFactory::make("fakesink").build()?;
+        let pipeline = gst::Pipeline::new();
+        let chain = [source.upcast_ref(), &enc, &caps, &out];
+        pipeline.add_many(chain)?;
+        gst::Element::link_many(chain)?;
+        // Encoders may offset timestamps (x264 by 1000 hours): counted from
+        // the first frame's.
+        let count = Arc::new(Mutex::new((None, 0u64)));
+        let c = count.clone();
+        out.static_pad("sink")
+            .expect("fakesink has a sink pad")
+            .add_probe(gst::PadProbeType::BUFFER, move |_, info| {
+                if let Some(buf) = info.buffer()
+                    && let Some(pts) = buf.pts()
+                {
+                    let (first, bytes) = &mut *c.lock().unwrap();
+                    if pts >= *first.get_or_insert(pts) + gst::ClockTime::SECOND {
+                        *bytes += buf.size() as u64;
+                    }
+                }
+                gst::PadProbeReturn::Ok
+            });
+        pipeline.set_state(gst::State::Playing)?;
+        let bus = pipeline.bus().expect("pipelines have a bus");
+        let msg = bus.timed_pop_filtered(
+            gst::ClockTime::from_seconds(60),
+            &[gst::MessageType::Eos, gst::MessageType::Error],
+        );
+        let _ = pipeline.set_state(gst::State::Null);
+        match msg.as_ref().map(|m| m.view()) {
+            Some(gst::MessageView::Eos(_)) => {}
+            Some(gst::MessageView::Error(e)) => anyhow::bail!("{}", e.error()),
+            _ => anyhow::bail!("did not finish within 60 seconds"),
+        }
+        Ok((count.lock().unwrap().1 * 8 / 3000) as u32)
+    }
+
+    /// The software encoders hold the low-quality version's bitrate on
+    /// busy content, which is what slow connections need it for. OpenH264
+    /// without frame skipping sent 4 times the bitrate on these patterns
+    /// (and 50 times on noise).
+    #[test]
+    fn low_quality_holds_its_bitrate() {
+        crate::init().unwrap();
+        let s = LowSettings::for_stream(
+            Endpoint {
+                url: String::new(),
+                token: String::new(),
+            },
+            None,
+        );
+        let mut tried = 0;
+        for name in ["x264enc", "openh264enc"] {
+            let Some(cand) = Candidate::by_factory(name).filter(|c| c.probe().is_ok()) else {
+                continue;
+            };
+            tried += 1;
+            for pattern in [
+                "pattern=zone-plate kt2=2 kx2=4 ky2=4",
+                "pattern=smpte horizontal-speed=8",
+            ] {
+                let kbps = low_kbps(cand, &s, pattern).unwrap_or_else(|e| panic!("{name}: {e:#}"));
+                let target = s.bitrate_kbps;
+                assert!(
+                    (target * 7 / 10..=target * 13 / 10).contains(&kbps),
+                    "{name} on {pattern}: {kbps} kbit/s for {target}"
+                );
+            }
+        }
+        assert!(tried > 0, "no software H.264 encoder to test with");
     }
 
     #[test]
