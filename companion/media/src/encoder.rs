@@ -263,8 +263,10 @@ impl Candidate {
     /// `shared_contexts`). Not into a DMA-BUF: given KWin's DMA-BUF caps,
     /// vapostproc would pass the frame through rather than copy it, and
     /// GStreamer 1.28 refuses DMA-BUF to an appsink altogether. The copy
-    /// keeps the source's size and format; the publishing pipeline's copy
-    /// converts and scales (see `copy_description`). The surfaces come from
+    /// converts to the encoders' NV12 at the source's size, the one GPU
+    /// pass per frame there was before (a copy in the source's RGB, then
+    /// converted, kept the GPU twice as busy); the converters in front of
+    /// each encoder scale. The surfaces come from
     /// a pool without an upper limit (vapostproc's own, as the appsink
     /// proposes none), so the frames the frame clock and the publishing
     /// side hold never leave the capture without one. vapostproc also makes
@@ -290,7 +292,9 @@ impl Candidate {
     /// them copied in instead; DMA-BUF from PipeWire is imported as before.
     pub fn capture_copy_description(&self) -> Option<&'static str> {
         match self.upload {
-            Upload::Va => Some("vapostproc ! capsfilter caps=\"video/x-raw(memory:VAMemory)\""),
+            Upload::Va => {
+                Some("vapostproc ! capsfilter caps=\"video/x-raw(memory:VAMemory),format=NV12\"")
+            }
             Upload::Gl => Some(
                 "identity drop-allocation=true ! glupload ! glcolorconvert ! glshader ! capsfilter caps=\"video/x-raw(memory:GLMemory),format=RGBA\"",
             ),
@@ -299,10 +303,10 @@ impl Candidate {
     }
 
     /// The copy in the publishing pipeline, before the stream and its
-    /// low-quality version branch off (VA-API): it converts the capture's
-    /// copy (see `capture_copy_description`) into the encoders' NV12 once
-    /// for both. It keeps the source's size (see `publish::copy_bin`): the
-    /// capsfilter "size" gets it.
+    /// low-quality version branch off (VA-API). The capture's copy (see
+    /// `capture_copy_description`) already delivers NV12 at the source's
+    /// size, which this passes through. It keeps the source's size (see
+    /// `publish::copy_bin`): the capsfilter "size" gets it.
     pub fn copy_description(&self) -> Option<&'static str> {
         match self.upload {
             Upload::Va => Some(
