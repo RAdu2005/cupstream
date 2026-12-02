@@ -1,7 +1,8 @@
 //! Screen capture sources. On Wayland the system's screen-sharing dialog
 //! (xdg-desktop-portal) picks the screen or window and PipeWire delivers
-//! it; a restore token avoids asking again. X11 uses ximagesrc, Windows
-//! Windows.Graphics.Capture through d3d11screencapturesrc.
+//! it; a restore token avoids asking again. X11 uses ximagesrc. Windows
+//! uses d3d11screencapturesrc: DXGI Desktop Duplication for screens and
+//! Windows.Graphics.Capture for windows (see `screen_capture`).
 
 use anyhow::Context;
 use gst::prelude::*;
@@ -208,6 +209,39 @@ fn follow_input_size(bin: gst::Bin) -> gst::Bin {
     bin
 }
 
+/// A screen's capture bin (`target`: d3d11screencapturesrc's monitor-index
+/// or monitor-handle): DXGI Desktop Duplication when it starts here,
+/// otherwise Windows.Graphics.Capture with REPEAT_FRAMES.
+///
+/// WGC, as d3d11screencapturesrc uses it, does not hand over every frame
+/// even of a screen that changes at every refresh: about 50 fps on a
+/// 165 Hz screen whatever the stream's frame rate. Duplication gives a
+/// frame at the stream's rate, repeating the last one while nothing
+/// changes. It does not start everywhere (a screen driven by another GPU,
+/// the secure desktop, too many duplications at once), hence the trial
+/// start. Windows can only be captured with WGC.
+#[cfg(windows)]
+fn screen_bin(target: &str, fps: u32, tail: &str) -> anyhow::Result<gst::Bin> {
+    let trial = format!("d3d11screencapturesrc capture-api=dxgi {target} ! fakesink");
+    let starts = gst::parse::launch(&trial).is_ok_and(|p| {
+        let ok = p.set_state(gst::State::Paused).is_ok();
+        let _ = p.set_state(gst::State::Null);
+        ok
+    });
+    if starts {
+        return bin_from(&format!(
+            "d3d11screencapturesrc capture-api=dxgi show-cursor=true {target} ! {} ! {tail}",
+            rate_filter(fps)
+        ));
+    }
+    tracing::warn!("DXGI Desktop Duplication does not start for {target}; capturing with WGC");
+    Ok(follow_input_size(bin_from(&format!(
+        "d3d11screencapturesrc capture-api=wgc show-cursor=true {target} ! {} ! {} ! {tail}",
+        rate_filter(fps),
+        REPEAT_FRAMES
+    ))?))
+}
+
 /// Drops frames that come sooner after the last one kept than `fps`
 /// allows, by their timestamps. Screen sources deliver frames when
 /// something changes, sometimes faster than the stream's frame rate. This
@@ -282,19 +316,17 @@ async fn open_source(source: &VideoSource, fps: u32, copy: bool) -> anyhow::Resu
             ))?))
         }
         #[cfg(windows)]
-        VideoSource::Monitor(i) => Ok(Capture::plain(follow_input_size(bin_from(&format!(
-            "d3d11screencapturesrc capture-api=wgc show-cursor=true monitor-index={i} ! {} ! {} ! {tail}",
-            rate_filter(fps),
-            REPEAT_FRAMES
-        ))?))),
+        VideoSource::Monitor(i) => Ok(Capture::plain(screen_bin(
+            &format!("monitor-index={i}"),
+            fps,
+            tail,
+        )?)),
         #[cfg(windows)]
-        VideoSource::MonitorHandle(h) => {
-            Ok(Capture::plain(follow_input_size(bin_from(&format!(
-                "d3d11screencapturesrc capture-api=wgc show-cursor=true monitor-handle={h} ! {} ! {} ! {tail}",
-                rate_filter(fps),
-                REPEAT_FRAMES
-            ))?)))
-        }
+        VideoSource::MonitorHandle(h) => Ok(Capture::plain(screen_bin(
+            &format!("monitor-handle={h}"),
+            fps,
+            tail,
+        )?)),
         #[cfg(windows)]
         VideoSource::Window(hwnd) => Ok(Capture::plain(follow_input_size(bin_from(&format!(
             "d3d11screencapturesrc capture-api=wgc show-cursor=true window-handle={hwnd} ! {} ! {} ! {tail}",
