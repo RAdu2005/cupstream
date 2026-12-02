@@ -49,7 +49,15 @@ Each watched stream with a low-quality version has a quality picker: **Auto**, *
 - **Auto** plays the source and switches to the low-quality version while the viewer's connection is the bottleneck: when every playing stream gets worse together (the bandwidth warning, overview 7.2), or when a single playing stream struggles while the server receives it from its sender without losses. It tries the source again after a minute, then after twice as long each time the source struggles again, up to 15 minutes.
 - The bandwidth warning offers **Switch to low quality** for the playing streams that have one.
 - Switching opens the other version's session and swaps it in once its video arrives, so the picture goes on meanwhile. While the low-quality version plays, the source's session stays open but paused (like a pre-warmed stream), so switching back only waits for a key frame. A transcoded version costs the server while its session is open, so a paused stream goes back to its paused source session.
-- If the low-quality version goes away or is refused, the stream plays its source.
+- If the low-quality version goes away or is refused, the stream plays its source, unless the browser cannot decode it ([video codecs](#video-codecs)).
+
+## Video codecs
+
+MediaMTX does not transcode a stream itself, so its viewers must decode what the sender sends. H.264 plays everywhere; AV1 does not (Safari and every iOS browser on devices without AV1 hardware decoding, older Firefox), and the low-quality version, sent or transcoded, is always H.264.
+
+- The server learns the video codec of a stream from MediaMTX's answer to its publisher (the first payload type of the answer's video section), and after a restart from MediaMTX's path list (`tracks2`). The `Stream` type's `videoCodec` (`"h264"`, `"vp8"`, `"vp9"` or `"av1"`, absent until known) carries it, in realtime `stream` events too; a new publisher replaces it.
+- A viewer of the stream itself (not of its low-quality version) whose offer has no `a=rtpmap` for that codec in its video section is refused with 415 `unsupported_codec` before MediaMTX sees the offer.
+- The player asks the browser what it decodes (`RTCRtpReceiver.getCapabilities('video')`), and treats a refusal with `unsupported_codec` the same way, since that answer can be wrong. When the browser cannot decode the source, it plays the low-quality version alone: no paused source session next to it, **Source** disabled in the picker, and no session while a transcoded stream is paused. Without a low-quality version, the tile says so and asks the streamer to switch to H.264 or turn on the low-quality version; it plays as soon as the stream has one, or a new codec.
 
 ## Trying it without the desktop app
 

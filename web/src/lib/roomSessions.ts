@@ -1,5 +1,6 @@
 import { ApiError } from '@/api/client';
 import type { Stream } from '@/api/types.gen';
+import { canDecode, unplayableMessage } from './codecs';
 import { realtime } from './realtime';
 import { playWhep, type Tracks, type WhepSession } from './whep';
 
@@ -32,7 +33,12 @@ export type SessionView = {
   error?: string;
   /** Machine-readable reason of the error, e.g. "too_many_streams". */
   code?: string;
+  /** This browser cannot decode the source's video, so only the low-quality version plays. */
+  sourceUnplayable?: boolean;
 };
+
+/** The server's code for a viewer whose browser cannot decode the stream's video. */
+export const UNSUPPORTED_CODEC = 'unsupported_codec';
 
 const NONE: Tracks = { video: false, audio: false };
 const ALL: Tracks = { video: true, audio: true };
@@ -76,6 +82,11 @@ type Entry = {
   wished: Quality;
   /** A version that could not be opened, not tried again until the wish or the stream's low version changes. */
   refusedQuality: Quality | null;
+  /**
+   * The video codec ("" when not known yet) the server said this browser
+   * cannot decode: the source is not tried again until the codec changes.
+   */
+  codecRefused: string | null;
   view: SessionView;
   busy: boolean;
   dirty: boolean;
@@ -98,6 +109,10 @@ type Entry = {
  * session stays open but paused, so switching back is quick. A transcoded
  * low version costs the server while its session is open, even paused, so a
  * paused stream goes back to its source.
+ *
+ * A browser that cannot decode the source's video (AV1 on many phones) plays
+ * the low-quality version, always H.264, alone; without one, it says why,
+ * and plays it as soon as the stream has one.
  *
  * Without pausing on the server (an older media server), paused streams get
  * no session and watching opens one.
@@ -150,6 +165,7 @@ export class RoomSessions {
           spare: null,
           wished: 'source',
           refusedQuality: null,
+          codecRefused: null,
           view: { status: 'connecting', media: null, paused: ALL, quality: 'source' },
           busy: false,
           dirty: false,
@@ -162,6 +178,7 @@ export class RoomSessions {
       if (s.state === 'live' && prev.get(s.id)?.state !== 'live') e.failed = false;
       const wished = this.qualities.get(s.id) ?? 'source';
       if (wished !== e.wished || s.lowQuality !== prev.get(s.id)?.lowQuality) e.refusedQuality = null;
+      if (e.codecRefused !== null && e.codecRefused !== (s.videoCodec ?? '')) e.codecRefused = null;
       e.wished = wished;
       this.kick(e);
     }
@@ -222,8 +239,14 @@ export class RoomSessions {
     await Promise.all([session?.close(), spare?.close()]);
   }
 
+  /** Whether this browser can decode the stream's source. */
+  private sourcePlayable(e: Entry, stream: Stream) {
+    return canDecode(stream.videoCodec) && e.codecRefused === null;
+  }
+
   /** The version a stream should play now. */
   private qualityFor(e: Entry, stream: Stream, want: Want): Quality {
+    if (!this.sourcePlayable(e, stream)) return 'low';
     let q = e.wished;
     // A paused transcode would keep running on the server for nothing.
     if (stream.lowQuality === 'none' || (want === 'paused' && stream.lowQuality === 'transcoded')) q = 'source';
@@ -242,10 +265,11 @@ export class RoomSessions {
     }
     const session: WhepSession = await this.open(`/api/streams/${e.streamId}/whep?${query}`, (state) => {
       if (state !== 'failed') return;
+      const stream = this.streams.get(e.streamId);
       if (session === e.spare) {
         e.spare = null;
         void session.close();
-      } else if (session === e.session && e.quality === 'low') {
+      } else if (session === e.session && e.quality === 'low' && stream && this.sourcePlayable(e, stream)) {
         // The low version went away: back to the source.
         e.refusedQuality = 'low';
         void this.drop(e).then(() => this.kick(e));
@@ -277,6 +301,17 @@ export class RoomSessions {
       return;
     }
     if (e.failed) return;
+    const playable = this.sourcePlayable(e, stream);
+    if (playable === !!e.view.sourceUnplayable) this.setView(e, { sourceUnplayable: !playable });
+    if (
+      !playable &&
+      (stream.lowQuality === 'none' ||
+        e.refusedQuality === 'low' ||
+        (want === 'paused' && stream.lowQuality === 'transcoded'))
+    ) {
+      await this.unplayable(e, stream, want);
+      return;
+    }
     const quality = this.qualityFor(e, stream, want);
 
     if (!e.session) {
@@ -287,6 +322,12 @@ export class RoomSessions {
       } catch (err) {
         if (err instanceof ApiError && err.code === 'pause_unsupported') {
           this.pauseSupported = false;
+          e.dirty = true;
+          return;
+        }
+        if (err instanceof ApiError && err.code === UNSUPPORTED_CODEC && quality === 'source') {
+          // The browser cannot decode the source after all: the low version, if any, plays.
+          e.codecRefused = stream.videoCodec ?? '';
           e.dirty = true;
           return;
         }
@@ -382,6 +423,10 @@ export class RoomSessions {
       try {
         next = await this.openSession(e, quality, startPaused);
       } catch (err) {
+        if (err instanceof ApiError && err.code === UNSUPPORTED_CODEC && quality === 'source') {
+          e.codecRefused = this.streams.get(e.streamId)?.videoCodec ?? '';
+          return; // the low version goes on
+        }
         // Keep playing what plays, and say why when the source was refused.
         e.refusedQuality = quality;
         if (quality === 'source') this.fail(e, err);
@@ -397,7 +442,8 @@ export class RoomSessions {
     e.quality = quality;
     e.paused = paused;
     this.setView(e, { status: 'ready', media: next.stream, paused, quality, error: undefined, code: undefined });
-    if (quality === 'low' && this.pauseSupported) {
+    const stream = this.streams.get(e.streamId);
+    if (quality === 'low' && this.pauseSupported && stream && this.sourcePlayable(e, stream)) {
       try {
         await old.control('pause', ALL);
         e.spare = old;
@@ -407,6 +453,27 @@ export class RoomSessions {
       }
     }
     await old.close();
+  }
+
+  /**
+   * A stream whose source this browser cannot decode, with no low-quality
+   * version to play instead (or a transcode, which a paused stream would keep
+   * running for nothing): no session, and without a low version, the reason.
+   * It plays once the stream's low version or codec changes.
+   */
+  private async unplayable(e: Entry, stream: Stream, want: Want) {
+    if (e.session) await this.drop(e);
+    const paused = want === 'paused' && stream.lowQuality === 'transcoded' && e.refusedQuality !== 'low';
+    const error = paused ? undefined : unplayableMessage(stream.videoCodec, stream.user.displayName);
+    if (e.view.media || e.view.error !== error) {
+      this.setView(e, {
+        status: error ? 'error' : 'connecting',
+        media: null,
+        paused: ALL,
+        error,
+        code: error ? UNSUPPORTED_CODEC : undefined,
+      });
+    }
   }
 
   private fail(e: Entry, err: unknown) {

@@ -1,4 +1,5 @@
 import type { Stream } from '@/api/types.gen';
+import { decodes } from '@/test/decodes';
 import {
   AUTO_RETRY_MS,
   loadChoice,
@@ -36,6 +37,15 @@ test('plays the low version only when the stream has one', () => {
   expect(qualityOf(stream('a'), 'auto', false)).toBe('source');
   expect(qualityOf(stream('a'), 'auto', true)).toBe('low');
   expect(qualityOf(stream('a'), 'source', true)).toBe('source');
+});
+
+test('plays the low version of a stream this browser cannot decode', () => {
+  decodes('video/H264', 'video/VP8');
+  const av1 = (low: Stream['lowQuality']): Stream => ({ ...stream('a', low), videoCodec: 'av1' });
+  expect(qualityOf(av1('sent'), 'source', false)).toBe('low');
+  expect(qualityOf(av1('transcoded'), 'auto', false)).toBe('low');
+  expect(qualityOf(av1('none'), 'auto', false)).toBe('source');
+  expect(qualityOf({ ...stream('a'), videoCodec: 'h264' }, 'source', false)).toBe('source');
 });
 
 test("blames the viewer's connection when it is the bottleneck", () => {

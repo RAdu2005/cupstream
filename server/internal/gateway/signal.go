@@ -240,6 +240,9 @@ func (g *Gateway) forwardOffer(w http.ResponseWriter, r *http.Request, rec store
 			writeErr(w, http.StatusBadRequest, "", err.Error())
 			return false
 		}
+		if variant == VariantMain && g.refuseCodec(w, rec.ID, offer) {
+			return false
+		}
 		if tab = t; tab != "" {
 			// Kept in MediaMTX's session list, so it survives a restart.
 			query.Set("t", tab)
@@ -272,7 +275,7 @@ func (g *Gateway) forwardOffer(w http.ResponseWriter, r *http.Request, rec store
 	if publish {
 		kind = "whip"
 		if offer, err = filterPublishOffer(offer); err != nil {
-			writeErr(w, http.StatusUnsupportedMediaType, "unsupported_codec", err.Error())
+			writeErr(w, http.StatusUnsupportedMediaType, CodeUnsupportedCodec, err.Error())
 			return false
 		}
 	}
@@ -320,6 +323,9 @@ func (g *Gateway) forwardOffer(w http.ResponseWriter, r *http.Request, rec store
 	}
 
 	g.addSession(&session{mtxID: mtxID, secret: secret, streamID: rec.ID, variant: variant, publish: publish, userID: userID, tab: tab, created: g.now(), paused: paused})
+	if publish && variant == VariantMain {
+		g.published(rec.ID, string(answer))
+	}
 
 	h := w.Header()
 	h.Set("Content-Type", sdpType)

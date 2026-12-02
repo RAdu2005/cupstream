@@ -1,5 +1,6 @@
 import type { Stream } from '@/api/types.gen';
 import { SENDER_LOSS, type Verdict } from './bandwidth';
+import { canDecode } from './codecs';
 import type { Quality } from './roomSessions';
 
 /**
@@ -38,6 +39,8 @@ export function hasLow(s: Stream) {
 /** The version a stream plays for a choice and Auto's decision. */
 export function qualityOf(s: Stream, choice: QualityChoice, autoLow: boolean): Quality {
   if (!hasLow(s)) return 'source';
+  // The low version is H.264, which every browser decodes.
+  if (!canDecode(s.videoCodec)) return 'low';
   return choice === 'low' || (choice === 'auto' && autoLow) ? 'low' : 'source';
 }
 

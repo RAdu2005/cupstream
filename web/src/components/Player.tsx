@@ -2,8 +2,9 @@ import clsx from 'clsx';
 import { Loader2, Maximize, Minimize, Pause, Play, Volume2, VolumeX, X } from 'lucide-react';
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import type { Stream } from '@/api/types.gen';
+import { CODEC_LABELS } from '@/lib/codecs';
 import { hasLow, type QualityChoice } from '@/lib/quality';
-import type { SessionView } from '@/lib/roomSessions';
+import { UNSUPPORTED_CODEC, type SessionView } from '@/lib/roomSessions';
 
 type Props = {
   stream: Stream;
@@ -67,9 +68,11 @@ export function Player({ stream, session, muted, volume, paused, compact, badge,
     overlay = (
       <>
         <p>{session.error}</p>
-        <button className="font-semibold text-accent hover:underline" onClick={on.onRetry}>
-          Try again
-        </button>
+        {session.code !== UNSUPPORTED_CODEC && (
+          <button className="font-semibold text-accent hover:underline" onClick={on.onRetry}>
+            Try again
+          </button>
+        )}
       </>
     );
   } else if (paused) {
@@ -84,6 +87,9 @@ export function Player({ stream, session, muted, volume, paused, compact, badge,
 
   const iconSize = compact ? 'size-3.5' : 'size-4';
   const low = session?.quality === 'low';
+  // Only the low-quality version plays when this browser cannot decode the source.
+  const sourceUnplayable = !!session?.sourceUnplayable;
+  const codec = stream.videoCodec && CODEC_LABELS[stream.videoCodec];
   return (
     <div
       ref={box}
@@ -148,14 +154,16 @@ export function Player({ stream, session, muted, volume, paused, compact, badge,
         <span className="flex-1 truncate px-1 text-xs font-semibold">{stream.user.displayName}</span>
         {!compact && hasLow(stream) && (
           <select
-            value={quality}
+            value={sourceUnplayable && quality === 'source' ? 'low' : quality}
             onChange={(e) => on.onQuality(e.target.value as QualityChoice)}
             aria-label={`Quality of ${label}`}
             title="Quality"
             className="rounded bg-black/60 px-1 py-1 text-xs hover:bg-white/15"
           >
             <option value="auto">{quality === 'auto' && low ? 'Auto (low)' : 'Auto'}</option>
-            <option value="source">Source</option>
+            <option value="source" disabled={sourceUnplayable}>
+              {sourceUnplayable ? `Source (${codec ? `${codec}, ` : ''}not supported)` : 'Source'}
+            </option>
             <option value="low">Low</option>
           </select>
         )}

@@ -87,9 +87,14 @@ func (f *Fake) serve(w http.ResponseWriter, r *http.Request) {
 	case p == "/v3/paths/list":
 		items := []map[string]any{}
 		for name := range f.onlinePathsLocked() {
-			item := map[string]any{"name": name, "online": true, "keyFrameInterval": nil}
+			item := map[string]any{"name": name, "online": true, "keyFrameInterval": nil, "tracks2": []any{}}
 			if v, ok := f.keyFrames[name]; ok {
 				item["keyFrameInterval"] = v
+			}
+			for _, s := range f.sessions {
+				if _, codec := firstVideoCodec(s.Offer); s.Path == name && s.State == "publish" && codec != "" {
+					item["tracks2"] = []any{map[string]any{"codec": strings.ToUpper(codec)}}
+				}
 			}
 			items = append(items, item)
 		}
@@ -209,6 +214,10 @@ func (f *Fake) signal(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/sdp")
 		w.WriteHeader(http.StatusCreated)
 		io.WriteString(w, "v=0\r\no=answer\r\n")
+		if pt, codec := firstVideoCodec(s.Offer); kind == "whip" && pt != "" {
+			// Like MediaMTX, accept the first video codec offered.
+			fmt.Fprintf(w, "m=video 9 UDP/TLS/RTP/SAVPF %s\r\na=rtpmap:%s %s/90000\r\n", pt, pt, codec)
+		}
 		return
 	}
 	if len(parts) != 4 {
@@ -271,6 +280,21 @@ func (f *Fake) StopOnDemand(path string) {
 			f.closeLocked(o)
 		}
 	}
+}
+
+// firstVideoCodec returns the first payload type of an offer's video
+// section and its codec, as named in the offer.
+func firstVideoCodec(offer string) (pt, codec string) {
+	for _, l := range strings.Split(offer, "\n") {
+		l = strings.TrimSpace(l)
+		if fields := strings.Fields(l); pt == "" && len(fields) > 3 && fields[0] == "m=video" {
+			pt = fields[3]
+		} else if rest, ok := strings.CutPrefix(l, "a=rtpmap:"+pt+" "); ok && pt != "" {
+			codec, _, _ = strings.Cut(rest, "/")
+			return pt, codec
+		}
+	}
+	return "", ""
 }
 
 func (f *Fake) onlinePathsLocked() map[string]bool {
