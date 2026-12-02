@@ -140,15 +140,20 @@ struct Live {
     client: Client,
     /// What is shared, to capture it again after the connection dropped.
     source: VideoSource,
-    /// The bitrate the user chose; the server's target only lowers it.
+    /// The bitrate the user typed; None: automatic.
+    chosen: Option<u32>,
+    /// The bitrate to encode at: the user's, or the automatic one for the
+    /// size and frame rate encoded. The server's target only lowers it.
     bitrate: u32,
     /// The server's last target for the stream, in bit/s (0: none).
     target: u64,
+    /// The video bitrate the encoder was last given.
+    applied: u32,
     generation: u64,
 }
 
 impl Live {
-    /// The video bitrate to encode at: the user's, lowered to the server's
+    /// The video bitrate to encode at: `bitrate`, lowered to the server's
     /// target minus audio.
     fn video_kbps(&self) -> u32 {
         if self.target == 0 {
@@ -156,6 +161,30 @@ impl Live {
         }
         let target = (self.target / 1000).saturating_sub(AUDIO_KBPS as u64) as u32;
         self.bitrate.min(target.max(MIN_VIDEO_KBPS))
+    }
+
+    /// Follows what is encoded now: an automatic bitrate is recomputed
+    /// once the first frame fixed the size, and again when another source
+    /// or quality changes it. Gives the encoder the result when it changed;
+    /// returns it, and whether the server's target is lowering it.
+    fn apply_bitrate(&mut self) -> (u32, bool) {
+        if let Some(kbps) = self.chosen {
+            self.bitrate = kbps;
+        } else if let Some(kbps) = self.publisher.auto_bitrate() {
+            if kbps != self.bitrate {
+                tracing::info!(
+                    "automatic bitrate {kbps} kbit/s for {:?}",
+                    self.publisher.encoded_size()
+                );
+            }
+            self.bitrate = kbps;
+        }
+        let kbps = self.video_kbps();
+        if kbps != self.applied {
+            self.publisher.set_bitrate(kbps);
+            self.applied = kbps;
+        }
+        (kbps, kbps < self.bitrate)
     }
 }
 
@@ -548,8 +577,10 @@ impl Core {
                     dest,
                     client,
                     source,
+                    chosen: settings.bitrate_kbps,
                     bitrate: settings.bitrate(),
                     target: 0,
+                    applied: settings.bitrate(),
                     generation: *generation,
                 });
                 self.update_status(|s| {
@@ -661,8 +692,12 @@ impl Core {
             };
             match attempt {
                 Ok(p) => {
-                    p.set_bitrate(live.video_kbps());
+                    // Until its first frame fixes the size, the new
+                    // encoder gets the bitrate in use before (the last
+                    // automatic one, a better guess than the preset's).
                     live.publisher = p;
+                    live.applied = 0;
+                    live.apply_bitrate();
                     drop(guard);
                     self.update_status(|s| {
                         s.phase = "live";
@@ -757,10 +792,9 @@ impl Core {
             let Some(live) = live.as_mut() else { return };
             live.publisher
                 .set_video(settings.preset.height(), settings.preset.fps());
+            live.chosen = settings.bitrate_kbps;
             live.bitrate = settings.bitrate();
-            let kbps = live.video_kbps();
-            live.publisher.set_bitrate(kbps);
-            (kbps, kbps < live.bitrate)
+            live.apply_bitrate()
         };
         tracing::info!(
             "quality {:?}, video bitrate {} kbit/s",
@@ -785,9 +819,7 @@ impl Core {
                 return;
             };
             live.target = max_bitrate;
-            let kbps = live.video_kbps();
-            live.publisher.set_bitrate(kbps);
-            (kbps, kbps < live.bitrate)
+            live.apply_bitrate()
         };
         let changed = self.status.lock().unwrap().bitrate_kbps != Some(applied.0);
         if changed {
@@ -859,9 +891,9 @@ async fn watch(core: Arc<Core>, generation: u64) {
     let mut tick = tokio::time::interval(Duration::from_millis(250));
     loop {
         tick.tick().await;
-        let (error, audio, low) = {
-            let live = core.live.lock().unwrap();
-            let Some(live) = live.as_ref().filter(|l| l.generation == generation) else {
+        let (error, audio, low, bitrate) = {
+            let mut live = core.live.lock().unwrap();
+            let Some(live) = live.as_mut().filter(|l| l.generation == generation) else {
                 return;
             };
             let bus = live.publisher.bus();
@@ -890,7 +922,7 @@ async fn watch(core: Arc<Core>, generation: u64) {
                         .collect()
                 })
                 .unwrap_or_default();
-            (error, audio, low)
+            (error, audio, low, live.apply_bitrate())
         };
         if let Some(e) = error {
             if !core.reconnect(generation, e.clone()).await {
@@ -901,12 +933,16 @@ async fn watch(core: Arc<Core>, generation: u64) {
         }
         let changed = {
             let st = core.status.lock().unwrap();
-            st.audio != audio || st.low.as_ref() != Some(&low)
+            st.audio != audio
+                || st.low.as_ref() != Some(&low)
+                || (st.bitrate_kbps, st.limited) != (Some(bitrate.0), bitrate.1)
         };
         if changed {
             core.update_status(|s| {
                 s.audio = audio;
                 s.low = Some(low);
+                s.bitrate_kbps = Some(bitrate.0);
+                s.limited = bitrate.1;
             });
         }
     }
@@ -1062,7 +1098,8 @@ fn get_settings(core: State<'_, Arc<Core>>) -> Settings {
 fn save_settings(core: State<'_, Arc<Core>>, settings: Settings) -> CmdResult<()> {
     let old = core.settings();
     let server_changed = old.server != settings.server;
-    let quality_changed = old.preset != settings.preset || old.bitrate() != settings.bitrate();
+    let quality_changed =
+        old.preset != settings.preset || old.bitrate_kbps != settings.bitrate_kbps;
     settings.save(&core.settings_path).map_err(CmdError::from)?;
     *core.settings.lock().unwrap() = settings;
     core.register_hotkey();

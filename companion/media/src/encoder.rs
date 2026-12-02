@@ -480,6 +480,46 @@ pub fn set_bitrate(enc: &gst::Element, kbps: u32) {
     }
 }
 
+/// What screen content needs to look sharp with H.264, in kbit/s, at a
+/// width, height and frame rate. Between these points the bitrate follows
+/// a power of the pixel rate (straight lines on a log-log scale): twice
+/// the pixels need less than twice the bits.
+const AUTO_POINTS: [(u32, u32, u32, u32); 5] = [
+    (1280, 720, 30, 3000),
+    (1920, 1080, 30, 4500),
+    (1920, 1080, 60, 6000),
+    (2560, 1440, 60, 9000),
+    (3840, 2160, 60, 16000),
+];
+/// The automatic bitrate of H.264 never goes below this, for a small
+/// window at a low frame rate.
+const AUTO_MIN_KBPS: f64 = 1000.0;
+
+/// The automatic bitrate in kbit/s for a stream encoded at this size and
+/// frame rate: interpolated between [`AUTO_POINTS`] by pixel rate, below
+/// 720p30 along the first segment down to [`AUTO_MIN_KBPS`], and no more
+/// than 4K60's above it. AV1 needs about a third less. Rounded to 100
+/// kbit/s.
+pub fn auto_bitrate(codec: Codec, width: u32, height: u32, fps: u32) -> u32 {
+    let rate = |w: u32, h: u32, f: u32| f64::from(w) * f64::from(h) * f64::from(f.max(1));
+    let pixels = rate(width, height, fps).max(1.0).ln();
+    let points = AUTO_POINTS.map(|(w, h, f, kbps)| (rate(w, h, f).ln(), f64::from(kbps).ln()));
+    // The segment the pixel rate falls in, or the first one below it.
+    let (lo, hi) = points
+        .windows(2)
+        .map(|s| (s[0], s[1]))
+        .find(|(_, hi)| pixels <= hi.0)
+        .unwrap_or((points[points.len() - 2], points[points.len() - 1]));
+    let t = (pixels - lo.0) / (hi.0 - lo.0);
+    let max = points[points.len() - 1].1.exp();
+    let h264 = (lo.1 + t * (hi.1 - lo.1)).exp().clamp(AUTO_MIN_KBPS, max);
+    let kbps = match codec {
+        Codec::H264 => h264,
+        Codec::Av1 => h264 * 2.0 / 3.0,
+    };
+    ((kbps / 100.0).round() * 100.0) as u32
+}
+
 /// What decides which encoders work, so a `report` can be kept until it
 /// changes: the GStreamer version; the candidates installed (the hardware
 /// plugins register an element only for a GPU that has the encoder), each
@@ -593,4 +633,54 @@ pub fn report() -> Vec<(&'static Candidate, Result<(), String>)> {
             )
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn auto_bitrate_meets_the_points() {
+        for (w, h, fps, kbps) in AUTO_POINTS {
+            assert_eq!(auto_bitrate(Codec::H264, w, h, fps), kbps, "{w}x{h}@{fps}");
+        }
+        assert_eq!(auto_bitrate(Codec::Av1, 1280, 720, 30), 2000);
+        assert_eq!(auto_bitrate(Codec::Av1, 1920, 1080, 60), 4000);
+        assert_eq!(auto_bitrate(Codec::Av1, 2560, 1440, 60), 6000);
+        assert_eq!(auto_bitrate(Codec::Av1, 3840, 2160, 60), 10700);
+    }
+
+    #[test]
+    fn auto_bitrate_follows_the_size() {
+        // 2560x1600 at 1080p: a little less than 1080p60.
+        assert_eq!(auto_bitrate(Codec::H264, 1728, 1080, 60), 5700);
+        // 720p60 lies between 720p30 and 1080p30.
+        assert_eq!(auto_bitrate(Codec::H264, 1280, 720, 60), 4200);
+        // An ultrawide 5120x1440 at its own size, between 1440p and 4K.
+        assert_eq!(auto_bitrate(Codec::H264, 5120, 1440, 60), 14700);
+        // Odd sizes (cupstream-cli --height 719) sit next to even ones.
+        let odd = auto_bitrate(Codec::H264, 1277, 719, 30);
+        assert!((2900..=3000).contains(&odd), "{odd}");
+        // More pixels never get fewer bits.
+        let mut last = 0;
+        for h in (2..=2400).step_by(2) {
+            let kbps = auto_bitrate(Codec::H264, h * 16 / 9, h, 60);
+            assert!(kbps >= last, "{h}p: {kbps} < {last}");
+            last = kbps;
+        }
+    }
+
+    #[test]
+    fn auto_bitrate_is_clamped() {
+        // Below 720p30, along the first segment, down to the floor.
+        assert_eq!(auto_bitrate(Codec::H264, 640, 360, 30), 1500);
+        assert_eq!(auto_bitrate(Codec::H264, 320, 240, 30), 1000);
+        assert_eq!(auto_bitrate(Codec::H264, 2, 2, 1), 1000);
+        assert_eq!(auto_bitrate(Codec::H264, 0, 0, 0), 1000);
+        assert_eq!(auto_bitrate(Codec::Av1, 2, 2, 1), 700);
+        // Above 4K60, no more than 4K60.
+        assert_eq!(auto_bitrate(Codec::H264, 3840, 2160, 120), 16000);
+        assert_eq!(auto_bitrate(Codec::H264, 7680, 4320, 60), 16000);
+        assert_eq!(auto_bitrate(Codec::Av1, 7680, 4320, 60), 10700);
+    }
 }

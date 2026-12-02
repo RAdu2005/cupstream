@@ -19,6 +19,7 @@ export function SettingsView({ status, onBack }: { status: Status; onBack: () =>
   const [account, setAccount] = useState<Account | null>(null);
   const [error, setError] = useState<string | null>(null);
   const codecId = useId();
+  const bitrateId = useId();
 
   useEffect(() => {
     void commands.getSettings().then(setSettings);
@@ -71,8 +72,13 @@ export function SettingsView({ status, onBack }: { status: Status; onBack: () =>
             ))}
           </select>
         </Field>
-        <Field label="Bitrate (kbit/s)">
+        <Field
+          label="Bitrate (kbit/s)"
+          htmlFor={bitrateId}
+          info="Automatic follows the size and frame rate actually sent: 6 Mbit/s for 1080p60, 16 for 4K60. While live, the main window shows the bitrate in use."
+        >
           <Input
+            id={bitrateId}
             type="number"
             min={500}
             max={50000}

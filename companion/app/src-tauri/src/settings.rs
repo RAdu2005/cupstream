@@ -3,7 +3,7 @@
 //! live on the server instead.
 
 use cupstream_media::audio::AudioMode;
-use cupstream_media::encoder::Codec;
+use cupstream_media::encoder::{self, Codec};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -45,20 +45,11 @@ impl Preset {
         }
     }
 
-    /// The automatic bitrate in kbit/s: what screen content needs to look
-    /// sharp with H.264; AV1 needs about a third less.
-    pub fn auto_bitrate(self, codec: Codec) -> u32 {
-        let h264 = match self {
-            Preset::P720_30 => 3000,
-            Preset::P1080_30 => 4500,
-            Preset::P1080_60 | Preset::Source => 6000,
-            Preset::P1440_60 => 9000,
-            Preset::P2160_60 => 16000,
-        };
-        match codec {
-            Codec::H264 => h264,
-            Codec::Av1 => h264 * 2 / 3,
-        }
+    /// The size a 16:9 screen is encoded at; for Source, a guess (1080p)
+    /// until the first frame says.
+    fn nominal_size(self) -> (u32, u32) {
+        let h = self.height().unwrap_or(1080);
+        (h * 16 / 9, h)
     }
 }
 
@@ -76,7 +67,8 @@ pub enum Audio {
 pub struct Settings {
     pub server: String,
     pub preset: Preset,
-    /// kbit/s; None picks it from the preset.
+    /// kbit/s; None picks it from the size and frame rate encoded (see
+    /// `encoder::auto_bitrate`).
     pub bitrate_kbps: Option<u32>,
     /// "h264" or "av1".
     pub codec: String,
@@ -122,9 +114,14 @@ impl Settings {
         }
     }
 
+    /// The video bitrate to start with: the user's, or the automatic one
+    /// for the preset's nominal size. Once the first frame fixed the size,
+    /// the automatic one follows what is encoded (`Live::apply_bitrate`).
     pub fn bitrate(&self) -> u32 {
-        self.bitrate_kbps
-            .unwrap_or_else(|| self.preset.auto_bitrate(self.codec()))
+        self.bitrate_kbps.unwrap_or_else(|| {
+            let (w, h) = self.preset.nominal_size();
+            encoder::auto_bitrate(self.codec(), w, h, self.preset.fps())
+        })
     }
 
     pub fn audio_mode(&self) -> AudioMode {
