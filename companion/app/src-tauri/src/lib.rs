@@ -18,7 +18,7 @@ use serde::Serialize;
 use settings::Settings;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
@@ -195,6 +195,29 @@ struct Prepared {
     audio: Option<audio::AudioCapture>,
 }
 
+/// What a go-live the server answered with a question (stream to the link
+/// room, end the stream live elsewhere) opened: the answer goes live with
+/// it rather than asking what to share again.
+struct Held {
+    since: Instant,
+    room: Option<String>,
+    settings: Settings,
+    prepared: Prepared,
+    warnings: Vec<String>,
+    source: VideoSource,
+}
+
+/// How long a capture is held for the answer. Holding the system's
+/// screen-sharing session keeps its indicator on.
+const HOLD: Duration = Duration::from_secs(60);
+
+/// Whether the server's refusal is a question for the user (see
+/// `CmdError`), which a go-live with `link_fallback` or `replace` answers.
+fn asks_user(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<ApiError>()
+        .is_some_and(|a| matches!(a.code.as_str(), "discord_unavailable" | "already_live"))
+}
+
 /// The source to open `capture`'s choice again without asking: the
 /// portal's restore token, valid while the app runs.
 fn reopen(source: VideoSource, capture: &capture::Capture) -> VideoSource {
@@ -262,6 +285,8 @@ pub struct Core {
     settings: Mutex<Settings>,
     session: Mutex<Option<(String, User)>>,
     live: Mutex<Option<Live>>,
+    /// The capture opened for a go-live that awaits the user's answer.
+    held: Mutex<Option<Held>>,
     status: Mutex<Status>,
     realtime: Mutex<Option<realtime::Realtime>>,
     events: mpsc::UnboundedSender<realtime::Event>,
@@ -382,6 +407,7 @@ impl Core {
     }
 
     fn forget_session(&self) {
+        self.release_held(None);
         *self.realtime.lock().unwrap() = None;
         *self.session.lock().unwrap() = None;
         let server = self.settings().server;
@@ -611,12 +637,34 @@ impl Core {
         settings: &Settings,
         opts: StartOptions,
     ) -> anyhow::Result<(publish::Publisher, Destination, Vec<String>, VideoSource)> {
-        let source = self.video_source(settings);
-        let (prepared, warnings) = self.prepare(settings, &source).await?;
-        let source = reopen(source, &prepared.capture);
+        let (prepared, warnings, source) = match self.take_held(&opts, settings) {
+            Some(h) => (h.prepared, h.warnings, h.source),
+            None => {
+                let source = self.video_source(settings);
+                let (prepared, warnings) = self.prepare(settings, &source).await?;
+                let source = reopen(source, &prepared.capture);
+                (prepared, warnings, source)
+            }
+        };
         // The stream is created last, so a cancelled screen choice does not
-        // leave one behind.
-        let dest = client.start_stream(&opts).await?;
+        // leave one behind. When the server asks the user first, what was
+        // opened is held for the answer, so it does not ask again.
+        let dest = match client.start_stream(&opts).await {
+            Ok(dest) => dest,
+            Err(e) => {
+                if asks_user(&e) {
+                    self.hold(Held {
+                        since: Instant::now(),
+                        room: opts.room.clone(),
+                        settings: settings.clone(),
+                        prepared,
+                        warnings,
+                        source,
+                    });
+                }
+                return Err(e);
+            }
+        };
         match publish(prepared, settings, &dest) {
             Ok(p) => Ok((p, dest, warnings, source)),
             Err(e) => {
@@ -625,6 +673,48 @@ impl Core {
                 }
                 Err(e)
             }
+        }
+    }
+
+    /// Holds what a go-live opened until the user answers the server's
+    /// question, for `HOLD` at most.
+    fn hold(self: &Arc<Self>, held: Held) {
+        let since = held.since;
+        let old = self.held.lock().unwrap().replace(held);
+        drop(old);
+        let this = self.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(HOLD).await;
+            this.release_held(Some(since));
+        });
+    }
+
+    /// The held capture, when this go-live answers its question; any other
+    /// go-live closes it.
+    fn take_held(&self, opts: &StartOptions, settings: &Settings) -> Option<Held> {
+        let held = self.held.lock().unwrap().take()?;
+        let answers = (opts.link_fallback || opts.replace)
+            && opts.room == held.room
+            && *settings == held.settings
+            && held.since.elapsed() < HOLD;
+        if !answers {
+            tracing::info!("closing the capture held for another go-live");
+            return None;
+        }
+        Some(held)
+    }
+
+    /// Closes the held capture: the one held since `since`, or any.
+    fn release_held(&self, since: Option<Instant>) {
+        let held = {
+            let mut held = self.held.lock().unwrap();
+            if since.is_some_and(|s| held.as_ref().is_none_or(|h| h.since != s)) {
+                return;
+            }
+            held.take()
+        };
+        if held.is_some() {
+            tracing::info!("closed the capture held for the user's answer");
         }
     }
 
@@ -1034,6 +1124,12 @@ async fn go_live(
         .await?)
 }
 
+/// The user cancelled the question going live asked: closes what it opened.
+#[tauri::command]
+fn cancel_go_live(core: State<'_, Arc<Core>>) {
+    core.release_held(None);
+}
+
 /// A screen or window in the picker, with a PNG thumbnail as a data URL.
 #[derive(Serialize)]
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -1313,6 +1409,7 @@ pub fn run() {
                 settings_path,
                 session: Mutex::default(),
                 live: Mutex::default(),
+                held: Mutex::default(),
                 status: Mutex::new(idle_status()),
                 realtime: Mutex::default(),
                 events,
@@ -1381,6 +1478,7 @@ pub fn run() {
             sign_in,
             sign_out,
             go_live,
+            cancel_go_live,
             list_sources,
             change_source,
             stop,

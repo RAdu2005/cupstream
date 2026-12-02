@@ -106,7 +106,10 @@ export function App() {
           error={error ?? status.error}
           onGoLive={goLive}
           onRequestGoLive={requestGoLive}
-          onCancel={() => setPrompt(null)}
+          onCancel={() => {
+            setPrompt(null);
+            void commands.cancelGoLive();
+          }}
           onChangeSource={() => {
             if (status.picker) {
               setPicking('change');
