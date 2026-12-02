@@ -17,10 +17,11 @@ export function StreamGraceBanner() {
 
   const onMessage = useCallback((msg: ServerMessage) => {
     if (msg.type !== 'streamGrace') return;
-    setNow(Date.now());
-    setGrace(
-      msg.endsInMs > 0 ? { roomSlug: msg.roomSlug, streamId: msg.streamId, endsAt: Date.now() + msg.endsInMs } : null,
-    );
+    // One reading of the clock for both, or a millisecond between them shows
+    // one second more than the server sent.
+    const t = Date.now();
+    setNow(t);
+    setGrace(msg.endsInMs > 0 ? { roomSlug: msg.roomSlug, streamId: msg.streamId, endsAt: t + msg.endsInMs } : null);
   }, []);
   useUserEvents(onMessage);
 

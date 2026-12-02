@@ -38,7 +38,7 @@ Database changes go in a new migration: `make migration name=add_something` crea
 
 ## Deployment
 
-Every merge into `master` is deployed to https://cupstream.larp.love once CI passes; `/healthz` reports the running commit. [AGENTS.md](AGENTS.md) has the rules for branches, pull requests, deploys and rollbacks.
+Every merge into `master` that changes the server or the website is deployed to https://cupstream.larp.love once CI passes; `/healthz` reports the running commit. [AGENTS.md](AGENTS.md) has the rules for branches, pull requests, deploys and rollbacks.
 
 MediaMTX is installed by hand, as a systemd service next to `cupstream.service`, and only changes when its pinned tag does. Take the binary from the image, so production runs the same build as development and CI:
 
