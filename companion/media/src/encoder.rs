@@ -451,6 +451,104 @@ pub fn set_bitrate(enc: &gst::Element, kbps: u32) {
     }
 }
 
+/// What decides which encoders work, so a `report` can be kept until it
+/// changes: the GStreamer version; the candidates installed (the hardware
+/// plugins register an element only for a GPU that has the encoder), each
+/// with the converter its probe runs and whether that converter's elements
+/// are installed (some need more than the driver); and on Linux the GPUs,
+/// their kernel drivers and the VA-API drivers. One line each.
+pub fn fingerprint() -> String {
+    let mut lines = vec![format!("gstreamer {}", gst::version_string())];
+    let mut converters = std::collections::BTreeSet::new();
+    for c in CANDIDATES.iter().filter(|c| c.installed()) {
+        let upload = c.upload_description(None);
+        converters.extend(
+            upload
+                .split('!')
+                .filter_map(|e| e.split_whitespace().next())
+                .map(str::to_owned),
+        );
+        lines.push(format!("element {}: {upload}", c.factory));
+    }
+    lines.extend(converters.into_iter().map(|e| {
+        let installed = gst::ElementFactory::find(&e).is_some();
+        format!("converter {e} {installed}")
+    }));
+    #[cfg(target_os = "linux")]
+    lines.extend(linux_drivers());
+    lines.join("\n")
+}
+
+/// The GPUs (PCI IDs and kernel driver of each render node), the NVIDIA
+/// driver version, and the VA-API drivers with their size and time, which
+/// change when Mesa is updated or swapped for another build.
+#[cfg(target_os = "linux")]
+fn linux_drivers() -> Vec<String> {
+    use std::fs;
+    let read = |p: std::path::PathBuf| {
+        fs::read_to_string(p)
+            .map(|s| s.trim().to_owned())
+            .unwrap_or_default()
+    };
+    let mut lines = vec![];
+    if let Ok(dir) = fs::read_dir("/sys/class/drm") {
+        for e in dir.flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if !name.starts_with("renderD") {
+                continue;
+            }
+            let dev = e.path().join("device");
+            let driver = fs::read_link(dev.join("driver"))
+                .ok()
+                .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+                .unwrap_or_default();
+            lines.push(format!(
+                "gpu {name} {}:{} {driver}",
+                read(dev.join("vendor")),
+                read(dev.join("device"))
+            ));
+        }
+    }
+    let nvidia = read("/sys/module/nvidia/version".into());
+    if !nvidia.is_empty() {
+        lines.push(format!("nvidia {nvidia}"));
+    }
+    let mut dirs: Vec<String> = std::env::var("LIBVA_DRIVERS_PATH")
+        .map(|v| v.split(':').map(str::to_owned).collect())
+        .unwrap_or_default();
+    dirs.extend(
+        [
+            "/usr/lib/dri",
+            "/usr/lib64/dri",
+            "/usr/lib/x86_64-linux-gnu/dri",
+            "/usr/lib/aarch64-linux-gnu/dri",
+        ]
+        .map(String::from),
+    );
+    for dir in dirs {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for e in entries.flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if !name.ends_with("_drv_video.so") {
+                continue;
+            }
+            // Following links: Mesa's drivers link to one library.
+            if let Ok(m) = fs::metadata(e.path()) {
+                let modified = m
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map_or(0, |d| d.as_secs());
+                lines.push(format!("va {dir}/{name} {} {modified}", m.len()));
+            }
+        }
+    }
+    lines.sort();
+    lines
+}
+
 /// Every candidate for this platform and whether it works here.
 pub fn report() -> Vec<(&'static Candidate, Result<(), String>)> {
     CANDIDATES

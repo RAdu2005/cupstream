@@ -3,15 +3,17 @@
 //! cupstream-media's; this crate adds the window, tray, sign-in, the
 //! realtime connection, the global hotkey and cupstream:// links.
 
+mod encoders;
 mod keychain;
 mod realtime;
 mod settings;
 
 use cupstream_client::{Account, ApiError, Client, Destination, SignIn, StartOptions, User};
 use cupstream_media::capture::{self, VideoSource};
-use cupstream_media::encoder::{self, Candidate};
+use cupstream_media::encoder::{self, Candidate, Codec};
 use cupstream_media::low::{LowSettings, LowState};
 use cupstream_media::{audio, publish};
+use encoders::Checked;
 use serde::Serialize;
 use settings::Settings;
 use std::path::PathBuf;
@@ -238,8 +240,24 @@ pub struct Core {
     op: tokio::sync::Mutex<u64>,
     /// The chosen encoder, by codec and setting, so it is probed once.
     encoder: Mutex<Option<(String, &'static Candidate)>>,
+    /// Which encoders work here (see `encoders`), kept in this file.
+    encoders_path: PathBuf,
+    encoder_check: Mutex<EncoderCheck>,
     toggle_item: Mutex<Option<MenuItem<tauri::Wry>>>,
 }
+
+/// Where the check of the encoders stands.
+#[derive(Default)]
+struct EncoderCheck {
+    result: Option<Checked>,
+    /// A check, or the reading of the saved one, is under way.
+    busy: bool,
+    /// Encoders are being probed, which takes seconds.
+    probing: bool,
+}
+
+/// Why going live sends H.264 when AV1 is chosen.
+const NO_AV1: &str = "This computer cannot encode AV1, so it sends H.264.";
 
 fn device_name() -> String {
     let host = std::env::var("COMPUTERNAME")
@@ -347,19 +365,131 @@ impl Core {
         });
     }
 
-    fn choose_encoder(&self, settings: &Settings) -> anyhow::Result<&'static Candidate> {
+    /// The settings to stream with: AV1 falls back to H.264 when the check
+    /// found no AV1 encoder, with a warning that says so.
+    fn stream_settings(&self) -> (Settings, Option<String>) {
+        let mut s = self.settings();
+        let no_av1 = s.codec() == Codec::Av1
+            && self
+                .encoder_check
+                .lock()
+                .unwrap()
+                .result
+                .as_ref()
+                .is_some_and(|c| !c.supports(Codec::Av1));
+        if !no_av1 {
+            return (s, None);
+        }
+        s.codec = "h264".into();
+        s.encoder = None;
+        (s, Some(NO_AV1.into()))
+    }
+
+    fn choose_encoder(self: &Arc<Self>, settings: &Settings) -> anyhow::Result<&'static Candidate> {
         let key = format!("{:?}/{:?}", settings.codec(), settings.encoder);
         if let Some((k, c)) = self.encoder.lock().unwrap().as_ref()
             && *k == key
         {
             return Ok(c);
         }
-        let (c, skipped) = encoder::choose(settings.codec(), settings.encoder.as_deref())?;
+        let chosen = encoder::choose(settings.codec(), settings.encoder.as_deref());
+        // The probe here contradicting the saved check means something
+        // changed that the fingerprint did not show.
+        let contradicted = self
+            .encoder_check
+            .lock()
+            .unwrap()
+            .result
+            .as_ref()
+            .is_some_and(|check| match (&chosen, settings.encoder.as_deref()) {
+                (Ok((c, _)), _) => check.works(c.factory) == Some(false),
+                (Err(_), Some(name)) => check.works(name) == Some(true),
+                (Err(_), None) => check.supports(settings.codec()),
+            });
+        if contradicted {
+            tracing::info!("the encoders changed since they were checked; checking again");
+            self.check_encoders(true);
+        }
+        let (c, skipped) = chosen?;
         for s in skipped {
             tracing::info!("skipped encoder {s}");
         }
         *self.encoder.lock().unwrap() = Some((key, c));
         Ok(c)
+    }
+
+    /// The encoders as the window shows them.
+    fn encoder_list(&self) -> EncoderList {
+        let check = self.encoder_check.lock().unwrap();
+        EncoderList {
+            encoders: check
+                .result
+                .iter()
+                .flat_map(|c| &c.results)
+                .filter_map(|o| {
+                    let c = Candidate::by_factory(&o.factory)?;
+                    Some(EncoderView {
+                        factory: c.factory,
+                        label: c.label,
+                        codec: match c.codec {
+                            Codec::H264 => "h264",
+                            Codec::Av1 => "av1",
+                        },
+                        hardware: c.hardware,
+                        error: o.error.clone(),
+                    })
+                })
+                .collect(),
+            checked: check.result.is_some(),
+            checking: check.probing,
+        }
+    }
+
+    /// Brings the check of the encoders up to date in the background: the
+    /// saved one while it holds (see `encoders`), otherwise a new one;
+    /// `force` checks again regardless. The window hears of each change
+    /// ("encoders" event).
+    fn check_encoders(self: &Arc<Self>, force: bool) {
+        {
+            let mut check = self.encoder_check.lock().unwrap();
+            if check.busy {
+                return;
+            }
+            check.busy = true;
+        }
+        let this = self.clone();
+        std::thread::spawn(move || {
+            let fingerprint = encoders::fingerprint();
+            let saved = if force {
+                None
+            } else {
+                this.encoder_check
+                    .lock()
+                    .unwrap()
+                    .result
+                    .clone()
+                    .or_else(|| Checked::load(&this.encoders_path))
+                    .filter(|c| c.valid_now(&fingerprint))
+            };
+            let result = match saved {
+                Some(c) => c,
+                None => {
+                    this.encoder_check.lock().unwrap().probing = true;
+                    let _ = this.app.emit("encoders", this.encoder_list());
+                    let c = Checked::run(fingerprint);
+                    if let Err(e) = c.save(&this.encoders_path) {
+                        tracing::warn!("saving the encoder check failed: {e:#}");
+                    }
+                    c
+                }
+            };
+            *this.encoder_check.lock().unwrap() = EncoderCheck {
+                result: Some(result),
+                busy: false,
+                probing: false,
+            };
+            let _ = this.app.emit("encoders", this.encoder_list());
+        });
     }
 
     /// What going live shares: the picker's choice (Windows), or a new
@@ -388,7 +518,7 @@ impl Core {
             return Ok(());
         }
         let client = self.client()?;
-        let settings = self.settings();
+        let (settings, fallback) = self.stream_settings();
         self.update_status(|s| {
             s.phase = "starting";
             s.error = None;
@@ -396,8 +526,9 @@ impl Core {
         });
         let result = self.start(&client, &settings, opts).await;
         match result {
-            Ok((publisher, dest, warnings, source)) => {
+            Ok((publisher, dest, mut warnings, source)) => {
                 *generation += 1;
+                warnings.splice(0..0, fallback);
                 let room_url = dest
                     .room_slug
                     .as_deref()
@@ -513,7 +644,7 @@ impl Core {
         });
         for delay in [1, 2, 4, 8, 8] {
             tokio::time::sleep(Duration::from_secs(delay)).await;
-            let settings = self.settings();
+            let settings = self.stream_settings().0;
             // What is shared now: it may have changed since the last try.
             let source = self.live.lock().unwrap().as_ref().map(|l| l.source.clone());
             let Some(source) = source else { return false };
@@ -620,7 +751,7 @@ impl Core {
 
     /// Applies the quality and bitrate settings to the live stream.
     fn apply_quality(&self) {
-        let settings = self.settings();
+        let settings = self.stream_settings().0;
         let applied = {
             let mut live = self.live.lock().unwrap();
             let Some(live) = live.as_mut() else { return };
@@ -949,8 +1080,19 @@ fn save_settings(core: State<'_, Arc<Core>>, settings: Settings) -> CmdResult<()
     Ok(())
 }
 
+/// The encoders that are installed and whether each works here.
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct EncoderList {
+    encoders: Vec<EncoderView>,
+    /// Whether there is a check, saved or new.
+    checked: bool,
+    /// Whether encoders are being probed now.
+    checking: bool,
+}
+
 /// One encoder and whether it works on this computer.
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct EncoderView {
     factory: &'static str,
@@ -961,24 +1103,14 @@ struct EncoderView {
 }
 
 #[tauri::command]
-async fn encoders() -> CmdResult<Vec<EncoderView>> {
-    let list = tokio::task::spawn_blocking(encoder::report)
-        .await
-        .map_err(|e| CmdError::from(anyhow::Error::from(e)))?;
-    Ok(list
-        .into_iter()
-        .filter(|(_, r)| r.as_ref().err().is_none_or(|e| e != "not installed"))
-        .map(|(c, r)| EncoderView {
-            factory: c.factory,
-            label: c.label,
-            codec: match c.codec {
-                encoder::Codec::H264 => "h264",
-                encoder::Codec::Av1 => "av1",
-            },
-            hardware: c.hardware,
-            error: r.err(),
-        })
-        .collect())
+fn encoders(core: State<'_, Arc<Core>>) -> EncoderList {
+    core.encoder_list()
+}
+
+/// Probes the encoders again, at the user's request.
+#[tauri::command]
+fn check_encoders(core: State<'_, Arc<Core>>) {
+    core.check_encoders(true);
 }
 
 #[tauri::command]
@@ -1111,7 +1243,8 @@ pub fn run() {
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .setup(|app| {
             cupstream_media::init()?;
-            let settings_path = app.path().app_config_dir()?.join("settings.json");
+            let config_dir = app.path().app_config_dir()?;
+            let settings_path = config_dir.join("settings.json");
             let (events, mut events_rx) = mpsc::unbounded_channel();
             let core = Arc::new(Core {
                 app: app.handle().clone(),
@@ -1124,9 +1257,12 @@ pub fn run() {
                 events,
                 op: tokio::sync::Mutex::new(0),
                 encoder: Mutex::default(),
+                encoders_path: config_dir.join("encoders.json"),
+                encoder_check: Mutex::default(),
                 toggle_item: Mutex::default(),
             });
             app.manage(core.clone());
+            core.check_encoders(false);
             build_tray(app, &core)?;
             core.register_hotkey();
 
@@ -1190,6 +1326,7 @@ pub fn run() {
             get_settings,
             save_settings,
             encoders,
+            check_encoders,
             account,
             set_start_mode,
             set_visibility,
