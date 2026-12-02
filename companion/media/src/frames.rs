@@ -8,10 +8,13 @@
 //! publishing pipeline at the stream's frame rate, with fresh timestamps,
 //! repeating the last one while the screen does not change: the encoders
 //! get a constant frame rate, and a viewer's keyframe request is answered
-//! within a frame even on a still screen.
+//! within a frame even on a still screen. The frames' caps carry that frame
+//! rate rather than the capture's (see `capture::with_frame_rate`).
 
 use anyhow::{Context, anyhow};
 use gst::prelude::*;
+
+use crate::capture::with_frame_rate;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -180,11 +183,12 @@ impl FrameClock {
             .spawn(move || {
                 let mut next = Instant::now();
                 let mut last: Option<gst::Sample> = None;
-                let mut caps: Option<gst::Caps> = None;
+                // The capture's caps and the frame rate the source's caps
+                // were last made from.
+                let mut sent: Option<(gst::Caps, u32)> = None;
                 while !stop.load(Ordering::Relaxed) {
-                    let interval = Duration::from_nanos(
-                        1_000_000_000 / u64::from(fps.load(Ordering::Relaxed)),
-                    );
+                    let fps = fps.load(Ordering::Relaxed);
+                    let interval = Duration::from_nanos(1_000_000_000 / u64::from(fps));
                     {
                         let mut input = input.lock().unwrap();
                         if let Some(sample) = input.latest.try_pull_sample(gst::ClockTime::ZERO) {
@@ -203,11 +207,13 @@ impl FrameClock {
                     if let (Some(sample), Some(running)) = (&last, running)
                         && let Some(buffer) = sample.buffer()
                     {
-                        if let Some(c) = sample.caps().map(|c| c.to_owned())
-                            && caps.as_ref() != Some(&c)
+                        if let Some(c) = sample.caps()
+                            && sent
+                                .as_ref()
+                                .is_none_or(|(s, f)| s.as_ref() != c || *f != fps)
                         {
-                            source.set_caps(Some(&c));
-                            caps = Some(c);
+                            source.set_caps(Some(&with_frame_rate(c, fps)));
+                            sent = Some((c.to_owned(), fps));
                         }
                         // A new buffer sharing the frame's memory.
                         let mut out = buffer.copy();
@@ -269,7 +275,8 @@ impl FrameClock {
         Ok(())
     }
 
-    /// Changes the frame rate frames are sent on at.
+    /// Changes the frame rate frames are sent on at, and the one their caps
+    /// say: the encoders negotiate again and budget their bits for it.
     pub(crate) fn set_fps(&self, fps: u32) {
         self.fps.store(fps.max(1), Ordering::Relaxed);
     }

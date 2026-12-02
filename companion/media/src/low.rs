@@ -212,6 +212,7 @@ impl LowCtl {
         video.set_property("name", "low-video");
         if let Some(pad) = video.static_pad("sink") {
             crate::capture::limit_frame_rate(&pad, Arc::new(s.fps.into()));
+            announce_frame_rate(&pad, s.fps);
         }
         let enc = cand.make(&encoder::Settings {
             bitrate_kbps: s.bitrate_kbps,
@@ -381,6 +382,27 @@ impl LowCtl {
     }
 }
 
+/// The caps of the frames coming in through `pad` (the stream's) say the
+/// frame rate `limit_frame_rate` leaves of them: `fps`, or the stream's
+/// own when that is lower. The encoder budgets its bits from it.
+fn announce_frame_rate(pad: &gst::Pad, fps: u32) {
+    pad.add_probe(gst::PadProbeType::EVENT_DOWNSTREAM, move |_, info| {
+        if let Some(gst::PadProbeData::Event(ev)) = &mut info.data
+            && let gst::EventView::Caps(c) = ev.view()
+        {
+            let stream = c
+                .caps()
+                .structure(0)
+                .and_then(|s| s.get::<gst::Fraction>("framerate").ok())
+                .filter(|f| f.numer() > 0 && f.denom() > 0)
+                .map(|f| (f.numer() as u32).div_ceil(f.denom() as u32));
+            let fps = stream.map_or(fps, |s| s.min(fps));
+            *ev = gst::event::Caps::new(&crate::capture::with_frame_rate(c.caps(), fps));
+        }
+        gst::PadProbeReturn::Ok
+    });
+}
+
 /// Unlinks a branch from the tees and removes it, off the streaming
 /// threads; stopping its whipclientsink ends the low-quality session.
 fn detach(pipeline: &gst::Pipeline, branch: Branch) {
@@ -399,4 +421,53 @@ fn detach(pipeline: &gst::Pipeline, branch: Branch) {
         }
         let _ = pipeline.remove_many(&branch.elements);
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Caps with these frame rates in turn through `announce_frame_rate`
+    /// at 30 fps: the frame rates that come out, in frames a second.
+    fn announced(rates: &[&str]) -> Vec<i32> {
+        crate::init().unwrap();
+        let pipeline = gst::Pipeline::new();
+        let src = gst_app::AppSrc::builder().format(gst::Format::Time).build();
+        let sink = gst_app::AppSink::builder().sync(false).build();
+        pipeline
+            .add_many([src.upcast_ref::<gst::Element>(), sink.upcast_ref()])
+            .unwrap();
+        src.link(&sink).unwrap();
+        announce_frame_rate(&sink.static_pad("sink").unwrap(), 30);
+        pipeline.set_state(gst::State::Playing).unwrap();
+        let mut out = vec![];
+        for (i, rate) in rates.iter().enumerate() {
+            src.set_caps(Some(
+                &format!("video/x-raw,format=I420,width=64,height=64,framerate={rate}")
+                    .parse::<gst::Caps>()
+                    .unwrap(),
+            ));
+            let mut buf = gst::Buffer::with_size(64 * 64 * 3 / 2).unwrap();
+            buf.get_mut()
+                .unwrap()
+                .set_pts(gst::ClockTime::from_mseconds(i as u64 * 100));
+            src.push_buffer(buf).unwrap();
+            let sample = sink.pull_sample().unwrap();
+            let s = sample.caps().unwrap().structure(0).unwrap().to_owned();
+            assert!(!s.has_field("max-framerate"));
+            let rate = s.get::<gst::Fraction>("framerate").unwrap();
+            assert_eq!(rate.denom(), 1);
+            out.push(rate.numer());
+        }
+        let _ = pipeline.set_state(gst::State::Null);
+        out
+    }
+
+    #[test]
+    fn low_quality_caps_say_its_own_frame_rate() {
+        assert_eq!(
+            announced(&["60/1", "20624/125,max-framerate=20624/125", "24/1", "0/1"]),
+            [30, 30, 24, 30]
+        );
+    }
 }

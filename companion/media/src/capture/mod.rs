@@ -49,12 +49,16 @@ pub struct Capture {
     pub restore_token: Option<String>,
     /// The frame rate the bin's output is limited to.
     fps: Arc<AtomicU32>,
+    /// The capsfilter "rate" of sources that make frames at the frame rate
+    /// they negotiate (see `rate_filter`).
+    rate: Option<gst::Element>,
     _keep: Box<dyn std::any::Any + Send>,
 }
 
 impl Capture {
     fn plain(bin: gst::Bin) -> Self {
         Self {
+            rate: bin.by_name("rate"),
             bin,
             restore_token: None,
             fps: Arc::default(),
@@ -62,9 +66,18 @@ impl Capture {
         }
     }
 
-    /// Changes the frame rate the capture is limited to, while it runs.
+    /// Changes the frame rate the capture is limited to, while it runs. A
+    /// source with a capsfilter "rate" negotiates the new frame rate, and
+    /// the encoder after it follows.
     pub fn set_fps(&self, fps: u32) {
         self.fps.store(fps, Ordering::Relaxed);
+        if let Some(rate) = &self.rate {
+            let caps = rate.property::<gst::Caps>("caps");
+            let new = with_frame_rate(&caps, fps);
+            if new != caps {
+                rate.set_property("caps", new);
+            }
+        }
     }
 }
 
@@ -119,6 +132,31 @@ pub(crate) fn capture_tail() -> &'static str {
     "capsfilter caps=\"video/x-raw(ANY),pixel-aspect-ratio=1/1\""
 }
 
+/// These caps with the frame rate `fps`, and without the maximum frame
+/// rate some sources add. Encoders budget the bits of each frame from the
+/// frame rate in their caps, not from the timestamps: told 165 fps
+/// (PipeWire announces the monitor's refresh rate) while getting 60, they
+/// deliver about 60/165 of their bitrate.
+pub(crate) fn with_frame_rate(caps: &gst::CapsRef, fps: u32) -> gst::Caps {
+    let mut caps = caps.to_owned();
+    let fps = i32::try_from(fps.max(1)).unwrap_or(i32::MAX);
+    for s in caps.make_mut().iter_mut() {
+        s.set("framerate", gst::Fraction::new(fps, 1));
+        s.remove_field("max-framerate");
+    }
+    caps
+}
+
+/// A capsfilter fixing the frame rate of a source that makes frames at
+/// the frame rate it negotiates, so it makes them at the stream's and its
+/// caps say so: d3d11screencapturesrc otherwise picks 30 fps whatever the
+/// stream's. `Capture::set_fps` changes it while live; the source then
+/// negotiates again.
+#[cfg(windows)]
+fn rate_filter(fps: u32) -> String {
+    format!("capsfilter name=rate caps=\"video/x-raw(ANY),framerate={fps}/1\"")
+}
+
 /// Drops frames that come sooner after the last one kept than `fps`
 /// allows, by their timestamps. Screen sources deliver frames when
 /// something changes, sometimes faster than the stream's frame rate. This
@@ -166,7 +204,7 @@ pub async fn open(source: &VideoSource, fps: u32, copy: bool) -> anyhow::Result<
 }
 
 async fn open_source(source: &VideoSource, fps: u32, copy: bool) -> anyhow::Result<Capture> {
-    let rate = capture_tail();
+    let tail = capture_tail();
     // A pipewiresrc option: Linux only.
     #[cfg(target_os = "linux")]
     let copy = if copy { " always-copy=true" } else { "" };
@@ -174,35 +212,38 @@ async fn open_source(source: &VideoSource, fps: u32, copy: bool) -> anyhow::Resu
     let _ = copy;
     match source {
         VideoSource::Test => Ok(Capture::plain(bin_from(&format!(
-            "videotestsrc is-live=true pattern=ball ! capsfilter caps=video/x-raw,width=1920,height=1080,framerate={fps}/1"
+            "videotestsrc is-live=true pattern=ball ! capsfilter name=rate caps=video/x-raw,width=1920,height=1080,framerate={fps}/1"
         ))?)),
         #[cfg(target_os = "linux")]
         VideoSource::Portal {
             restore_token,
             remember,
-        } => portal::open(restore_token.as_deref(), *remember, rate, copy).await,
+        } => portal::open(restore_token.as_deref(), *remember, tail, copy).await,
         #[cfg(target_os = "linux")]
         VideoSource::PipeWire { target } => Ok(Capture::plain(bin_from(&format!(
-            "pipewiresrc target-object={target} do-timestamp=true keepalive-time=500{copy} ! {rate}"
+            "pipewiresrc target-object={target} do-timestamp=true keepalive-time=500{copy} ! {tail}"
         ))?)),
         #[cfg(target_os = "linux")]
         VideoSource::X11 { window } => {
             let xid = window.map(|w| format!(" xid={w}")).unwrap_or_default();
             Ok(Capture::plain(bin_from(&format!(
-                "ximagesrc use-damage=false show-pointer=true{xid} ! {rate}"
+                "ximagesrc use-damage=false show-pointer=true{xid} ! {tail}"
             ))?))
         }
         #[cfg(windows)]
         VideoSource::Monitor(i) => Ok(Capture::plain(bin_from(&format!(
-            "d3d11screencapturesrc capture-api=wgc show-cursor=true monitor-index={i} ! {rate}"
+            "d3d11screencapturesrc capture-api=wgc show-cursor=true monitor-index={i} ! {} ! {tail}",
+            rate_filter(fps)
         ))?)),
         #[cfg(windows)]
         VideoSource::MonitorHandle(h) => Ok(Capture::plain(bin_from(&format!(
-            "d3d11screencapturesrc capture-api=wgc show-cursor=true monitor-handle={h} ! {rate}"
+            "d3d11screencapturesrc capture-api=wgc show-cursor=true monitor-handle={h} ! {} ! {tail}",
+            rate_filter(fps)
         ))?)),
         #[cfg(windows)]
         VideoSource::Window(hwnd) => Ok(Capture::plain(bin_from(&format!(
-            "d3d11screencapturesrc capture-api=wgc show-cursor=true window-handle={hwnd} ! {rate}"
+            "d3d11screencapturesrc capture-api=wgc show-cursor=true window-handle={hwnd} ! {} ! {tail}",
+            rate_filter(fps)
         ))?)),
     }
 }
@@ -228,7 +269,7 @@ mod portal {
     pub async fn open(
         restore_token: Option<&str>,
         remember: bool,
-        rate: &str,
+        tail: &str,
         copy: &str,
     ) -> anyhow::Result<Capture> {
         let proxy = Screencast::new()
@@ -271,13 +312,14 @@ mod portal {
         // keepalive-time repeats the last frame when the screen does not
         // change, so a viewer asking for a keyframe never waits long.
         let bin = bin_from(&format!(
-            "pipewiresrc fd={} path={node} do-timestamp=true keepalive-time=500{copy} ! {rate}",
+            "pipewiresrc fd={} path={node} do-timestamp=true keepalive-time=500{copy} ! {tail}",
             fd.as_raw_fd()
         ))?;
         Ok(Capture {
             bin,
             restore_token,
             fps: Arc::default(),
+            rate: None,
             _keep: Box::new(Session {
                 _fd: fd,
                 _session: session,
@@ -410,6 +452,54 @@ mod tests {
             }
         }
         assert!(tried > 0);
+    }
+
+    /// A source that makes frames at the frame rate it negotiates, like
+    /// d3d11screencapturesrc on Windows, where the capture feeds the
+    /// encoder directly: the test source. Its frames' caps say the stream's
+    /// frame rate, also after `set_fps` changed it while running (the
+    /// source negotiated again). Not the number of frames: a slow machine
+    /// draws fewer than asked, then catches up in bursts.
+    #[test]
+    fn a_source_follows_the_frame_rate() {
+        crate::init().unwrap();
+        let capture = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(open(&VideoSource::Test, 60, false))
+            .unwrap();
+        let pipeline = gst::Pipeline::new();
+        let sink = gst::ElementFactory::make("fakesink")
+            .property("sync", false)
+            .build()
+            .unwrap();
+        pipeline
+            .add_many([capture.bin.upcast_ref(), &sink])
+            .unwrap();
+        capture.bin.link(&sink).unwrap();
+        let pad = sink.static_pad("sink").unwrap();
+        // The frame rate the frames' caps say, once it is `want` (or after
+        // five seconds).
+        let rate = |want: i32| {
+            let mut rate = None;
+            for _ in 0..50 {
+                rate = pad
+                    .current_caps()
+                    .and_then(|c| c.structure(0)?.get::<gst::Fraction>("framerate").ok());
+                if rate == Some(gst::Fraction::new(want, 1)) {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            rate
+        };
+        pipeline.set_state(gst::State::Playing).unwrap();
+        let at_60 = rate(60);
+        capture.set_fps(30);
+        let at_30 = rate(30);
+        let _ = pipeline.set_state(gst::State::Null);
+        assert_eq!(at_60, Some(gst::Fraction::new(60, 1)));
+        assert_eq!(at_30, Some(gst::Fraction::new(30, 1)));
     }
 
     #[test]
