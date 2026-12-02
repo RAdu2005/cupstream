@@ -107,10 +107,13 @@ pub const CANDIDATES: &[Candidate] = &[
     ),
 ];
 
+// NVENC only through nvd3d11h264enc and nvd3d11av1enc. The nvcodec plugin
+// also registers nvh264enc and nvav1enc, the same encoder taking CUDA
+// memory, which cannot link after d3d11convert: listed too, they showed as a
+// second NVENC that is never available.
 #[cfg(windows)]
 pub const CANDIDATES: &[Candidate] = &[
     c("nvd3d11h264enc", "NVENC", Codec::H264, true, Upload::D3d11),
-    c("nvh264enc", "NVENC", Codec::H264, true, Upload::D3d11),
     c("amfh264enc", "AMD AMF", Codec::H264, true, Upload::D3d11),
     c(
         "qsvh264enc",
@@ -135,7 +138,6 @@ pub const CANDIDATES: &[Candidate] = &[
         Upload::System,
     ),
     c("nvd3d11av1enc", "NVENC", Codec::Av1, true, Upload::D3d11),
-    c("nvav1enc", "NVENC", Codec::Av1, true, Upload::D3d11),
     c("amfav1enc", "AMD AMF", Codec::Av1, true, Upload::D3d11),
     c(
         "qsvav1enc",
