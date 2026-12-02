@@ -225,20 +225,28 @@ impl Candidate {
         matches!(self.upload, Upload::System)
     }
 
-    /// Whether the capture's pipeline and the publishing pipeline must
-    /// share an OpenGL display and context: frames cross between them as
-    /// GL textures.
-    pub fn shares_gl(&self) -> bool {
-        matches!(self.upload, Upload::Gl)
+    /// The GStreamer contexts the capture's pipeline and the publishing
+    /// pipeline must share, as frames cross between them on the GPU: a VA
+    /// display for VA-API (VA surfaces, see `va`), an OpenGL display and
+    /// context for NVENC on Linux (GL textures, see `gl`). None for the
+    /// others.
+    pub(crate) fn shared_contexts(&self) -> anyhow::Result<Vec<gst::Context>> {
+        match self.upload {
+            Upload::Va => crate::va::shared_contexts(),
+            #[cfg(target_os = "linux")]
+            Upload::Gl => crate::gl::shared_contexts(),
+            _ => Ok(vec![]),
+        }
     }
 
     /// The memory the capture should deliver frames in for this encoder
-    /// (after `capture_copy_description`): DMA-BUF for VA-API, GL textures
-    /// for NVENC on Linux, system memory for the others. Fixed here because the capture runs in a
-    /// pipeline of its own (see `frames`) and cannot see the encoder.
+    /// (after `capture_copy_description`): VA surfaces for VA-API, GL
+    /// textures for NVENC on Linux, system memory for the others. Fixed here
+    /// because the capture runs in a pipeline of its own (see `frames`) and
+    /// cannot see the encoder.
     pub fn capture_caps(&self) -> gst::Caps {
         match self.upload {
-            Upload::Va => "video/x-raw(memory:DMABuf)".parse().expect("valid caps"),
+            Upload::Va => "video/x-raw(memory:VAMemory)".parse().expect("valid caps"),
             Upload::D3d11 => "video/x-raw(memory:D3D11Memory); video/x-raw"
                 .parse()
                 .expect("valid caps"),
@@ -248,19 +256,30 @@ impl Candidate {
     }
 
     /// A copy at the end of the capture, for encoders on the GPU: the
-    /// compositor's DMA-BUF frame is copied into a new DMA-BUF on the GPU
+    /// compositor's DMA-BUF frame is copied into a VA surface of our own
     /// and handed back at once, so the frame waiting for the frame clock,
     /// and the one being encoded, are never the compositor's own (KWin has
-    /// 4). DMA-BUF rather than VA memory, because the publishing pipeline
-    /// has a VA display of its own. vapostproc also makes the capture
-    /// negotiate DMA-BUF, as it did feeding the encoder directly.
+    /// 4). Both pipelines share the VA display the surface belongs to (see
+    /// `shared_contexts`). Not into a DMA-BUF: given KWin's DMA-BUF caps,
+    /// vapostproc would pass the frame through rather than copy it, and
+    /// GStreamer 1.28 refuses DMA-BUF to an appsink altogether. The copy
+    /// converts to the encoders' NV12 at the source's size, the one GPU
+    /// pass per frame there was before (a copy in the source's RGB, then
+    /// converted, kept the GPU twice as busy); the converters in front of
+    /// each encoder scale. The surfaces come from
+    /// a pool without an upper limit (vapostproc's own, as the appsink
+    /// proposes none), so the frames the frame clock and the publishing
+    /// side hold never leave the capture without one. vapostproc also makes
+    /// the capture negotiate DMA-BUF, as it did feeding the encoder
+    /// directly; other sources (X11, the test source) are uploaded.
     ///
     /// For NVENC, glupload imports the compositor's DMA-BUF frame and
     /// glshader draws it into a texture of its own (glcolorconvert alone
     /// would pass an RGBA frame through, still the compositor's). The
     /// texture stays on the GPU: NVIDIA's are tiled, which GStreamer does
     /// not export as DMA-BUF, so it crosses as GL memory instead (see
-    /// `shares_gl`). Other sources (X11, the test source) are uploaded.
+    /// `shared_contexts`). Other sources (X11, the test source) are
+    /// uploaded.
     ///
     /// The identity keeps a source from writing its frames into buffers
     /// glupload offers it. For frames in system memory, glupload (GStreamer
@@ -273,7 +292,9 @@ impl Candidate {
     /// them copied in instead; DMA-BUF from PipeWire is imported as before.
     pub fn capture_copy_description(&self) -> Option<&'static str> {
         match self.upload {
-            Upload::Va => Some("vapostproc ! capsfilter caps=\"video/x-raw(memory:DMABuf)\""),
+            Upload::Va => {
+                Some("vapostproc ! capsfilter caps=\"video/x-raw(memory:VAMemory),format=NV12\"")
+            }
             Upload::Gl => Some(
                 "identity drop-allocation=true ! glupload ! glcolorconvert ! glshader ! capsfilter caps=\"video/x-raw(memory:GLMemory),format=RGBA\"",
             ),
@@ -281,13 +302,11 @@ impl Candidate {
         }
     }
 
-    /// The copy right after the capture, before the stream and its
-    /// low-quality version branch off, for encoders on the GPU: it moves
-    /// each DMA-BUF frame into the GPU's own memory and hands the buffer
-    /// back to the compositor at once, so neither branch holds the
-    /// compositor's few buffers while frames wait or get scaled. It keeps
-    /// the source's size (see `publish::copy_bin`): the capsfilter "size"
-    /// gets it.
+    /// The copy in the publishing pipeline, before the stream and its
+    /// low-quality version branch off (VA-API). The capture's copy (see
+    /// `capture_copy_description`) already delivers NV12 at the source's
+    /// size, which this passes through. It keeps the source's size (see
+    /// `publish::copy_bin`): the capsfilter "size" gets it.
     pub fn copy_description(&self) -> Option<&'static str> {
         match self.upload {
             Upload::Va => Some(

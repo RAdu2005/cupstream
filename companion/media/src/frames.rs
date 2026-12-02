@@ -37,7 +37,7 @@ pub(crate) struct FrameClock {
     pub(crate) source: gst_app::AppSrc,
     copy: Option<String>,
     caps: gst::Caps,
-    /// Set on each capture pipeline (see `Candidate::shares_gl`).
+    /// Set on each capture pipeline (see `Candidate::shared_contexts`).
     contexts: Vec<gst::Context>,
     bus: gst::Bus,
     fps: Arc<AtomicU32>,
@@ -121,11 +121,10 @@ fn stop_capture(capture: &gst::Pipeline) {
 impl FrameClock {
     /// Puts the capture bin into a pipeline of its own, followed by `copy`
     /// when given (see `Candidate::capture_copy_description`). `caps` are the
-    /// memory the encoder takes (see `Candidate::capture_caps`), so the
-    /// capture negotiates DMA-BUF or shared memory as it would feeding the
-    /// encoder directly. `contexts` are set on every capture pipeline (see
-    /// `Candidate::shares_gl`). Errors of the capture are posted on `bus`,
-    /// the publishing pipeline's.
+    /// memory frames cross to the publishing pipeline in (see
+    /// `Candidate::capture_caps`). `contexts` are set on every capture
+    /// pipeline (see `Candidate::shared_contexts`). Errors of the capture
+    /// are posted on `bus`, the publishing pipeline's.
     pub(crate) fn new(
         capture_bin: &gst::Bin,
         copy: Option<&str>,
@@ -299,6 +298,16 @@ mod tests {
     /// publishing side that takes `encode_ms` per frame, for two seconds:
     /// (frames captured, frames published).
     fn run(capture_fps: u32, encode_ms: u64) -> (u32, u32) {
+        run_with(None, capture_fps, encode_ms).unwrap()
+    }
+
+    /// `run`, through `cand`'s copies when given, as the publisher runs
+    /// them.
+    fn run_with(
+        cand: Option<&crate::encoder::Candidate>,
+        capture_fps: u32,
+        encode_ms: u64,
+    ) -> anyhow::Result<(u32, u32)> {
         crate::init().unwrap();
         let capture_bin = gst::parse::bin_from_description(
             &format!("videotestsrc is-live=true ! capsfilter caps=video/x-raw,format=I420,width=64,height=64,framerate={capture_fps}/1"),
@@ -316,15 +325,25 @@ mod tests {
             });
 
         let publish = gst::Pipeline::new();
+        let contexts = match cand {
+            Some(c) => c.shared_contexts()?,
+            None => vec![],
+        };
+        for c in &contexts {
+            publish.set_context(c);
+        }
         let frames = FrameClock::new(
             &capture_bin,
-            None,
-            "video/x-raw".parse().unwrap(),
-            vec![],
+            cand.and_then(|c| c.capture_copy_description()),
+            cand.map_or_else(|| "video/x-raw".parse().unwrap(), |c| c.capture_caps()),
+            contexts,
             60,
             publish.bus().unwrap(),
-        )
-        .unwrap();
+        )?;
+        let mut chain = vec![frames.source.clone().upcast::<gst::Element>()];
+        if let Some(desc) = cand.and_then(|c| c.copy_description()) {
+            chain.push(gst::parse::bin_from_description(desc, true)?.upcast());
+        }
         // identity sleep-time: an encoder that needs encode_ms per frame.
         let slow = gst::ElementFactory::make("identity")
             .property("sleep-time", (encode_ms * 1000) as u32)
@@ -334,10 +353,9 @@ mod tests {
             .property("sync", false)
             .build()
             .unwrap();
-        publish
-            .add_many([frames.source.upcast_ref(), &slow, &sink])
-            .unwrap();
-        gst::Element::link_many([frames.source.upcast_ref(), &slow, &sink]).unwrap();
+        chain.extend([slow, sink.clone()]);
+        publish.add_many(&chain)?;
+        gst::Element::link_many(&chain)?;
         let published = Arc::new(AtomicU32::new(0));
         let p = published.clone();
         sink.static_pad("sink")
@@ -347,15 +365,24 @@ mod tests {
                 gst::PadProbeReturn::Ok
             });
 
-        publish.set_state(gst::State::Playing).unwrap();
-        frames.start(&publish).unwrap();
+        publish.set_state(gst::State::Playing)?;
+        frames.start(&publish)?;
         std::thread::sleep(Duration::from_secs(2));
         frames.stop();
+        let error = publish
+            .bus()
+            .unwrap()
+            .pop_filtered(&[gst::MessageType::Error]);
         let _ = publish.set_state(gst::State::Null);
-        (
+        if let Some(msg) = error
+            && let gst::MessageView::Error(e) = msg.view()
+        {
+            anyhow::bail!("{}", e.error());
+        }
+        Ok((
             captured.load(Ordering::Relaxed),
             published.load(Ordering::Relaxed),
-        )
+        ))
     }
 
     #[test]
@@ -365,6 +392,99 @@ mod tests {
         let (captured, published) = run(120, 50);
         assert!(captured >= 180, "captured {captured} in 2 s at 120 fps");
         assert!((25..=50).contains(&published), "published {published}");
+    }
+
+    /// VA-API: the capture's copy hands each frame on in a VA surface of
+    /// its own, which the frame clock, the appsrc and the publishing copy
+    /// hold while the encoder is slow; its pool must not run out (it has no
+    /// upper limit). Skipped where VA-API does not work.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_slow_encoder_does_not_slow_the_va_capture() {
+        crate::init().unwrap();
+        let cand = crate::encoder::Candidate::by_factory("vah264enc").unwrap();
+        if cand.probe().is_err() {
+            return;
+        }
+        let (captured, published) = run_with(Some(cand), 120, 50).unwrap();
+        assert!(captured >= 180, "captured {captured} in 2 s at 120 fps");
+        assert!((25..=50).contains(&published), "published {published}");
+    }
+
+    /// VA-API: frames cross from the capture's pipeline to the publishing
+    /// pipeline as VA surfaces, and the vapostproc on each side has the
+    /// same VA display, so the publishing side takes them as they are.
+    /// Skipped where VA-API does not work.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn va_frames_cross_on_one_display() {
+        crate::init().unwrap();
+        let cand = crate::encoder::Candidate::by_factory("vah264enc").unwrap();
+        if cand.probe().is_err() {
+            return;
+        }
+        let contexts = cand.shared_contexts().unwrap();
+        let capture_bin = gst::parse::bin_from_description(
+            "videotestsrc is-live=true ! capsfilter caps=video/x-raw,format=BGRx,width=64,height=64,framerate=30/1",
+            true,
+        )
+        .unwrap();
+        let publish = gst::Pipeline::new();
+        for c in &contexts {
+            publish.set_context(c);
+        }
+        let frames = FrameClock::new(
+            &capture_bin,
+            cand.capture_copy_description(),
+            cand.capture_caps(),
+            contexts,
+            60,
+            publish.bus().unwrap(),
+        )
+        .unwrap();
+        let copy =
+            gst::parse::bin_from_description(cand.copy_description().unwrap(), true).unwrap();
+        let sink = gst::ElementFactory::make("fakesink")
+            .property("sync", false)
+            .build()
+            .unwrap();
+        publish
+            .add_many([frames.source.upcast_ref(), copy.upcast_ref(), &sink])
+            .unwrap();
+        gst::Element::link_many([frames.source.upcast_ref(), copy.upcast_ref(), &sink]).unwrap();
+
+        publish.set_state(gst::State::Playing).unwrap();
+        frames.start(&publish).unwrap();
+        std::thread::sleep(Duration::from_millis(500));
+        // The display a pipeline's vapostproc has, as it answers a context
+        // query.
+        let display = |bin: &gst::Bin| {
+            let vpp = bin
+                .iterate_recurse()
+                .into_iter()
+                .flatten()
+                .find(|e| e.factory().is_some_and(|f| f.name() == "vapostproc"))?;
+            let mut q = gst::query::Context::new("gst.va.display.handle");
+            vpp.static_pad("src")?.query(&mut q).then_some(())?;
+            q.context()?
+                .structure()
+                .get::<gst::Object>("gst-display")
+                .ok()
+        };
+        let theirs = display(frames.capture.lock().unwrap().upcast_ref());
+        let ours = display(publish.upcast_ref());
+        let arriving = copy.static_pad("sink").unwrap().current_caps().unwrap();
+        frames.stop();
+        let _ = publish.set_state(gst::State::Null);
+
+        assert!(
+            arriving
+                .features(0)
+                .is_some_and(|f| f.contains("memory:VAMemory")),
+            "frames arrive as {arriving}"
+        );
+        let (theirs, ours) = (theirs.expect("capture display"), ours.expect("display"));
+        assert_eq!(theirs, ours, "the pipelines do not share a VA display");
     }
 
     #[test]
@@ -454,10 +574,10 @@ mod tests {
         {
             return;
         }
-        let Ok(contexts) = crate::gl::shared_contexts() else {
+        let cand = crate::encoder::Candidate::by_factory("nvh264enc").unwrap();
+        let Ok(contexts) = cand.shared_contexts() else {
             return;
         };
-        let cand = crate::encoder::Candidate::by_factory("nvh264enc").unwrap();
         let capture_bin = gst::parse::bin_from_description(
             "videotestsrc is-live=true ! capsfilter caps=video/x-raw,format=BGRx,width=64,height=64,framerate=30/1",
             true,

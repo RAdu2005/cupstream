@@ -123,15 +123,8 @@ impl Publisher {
         let frames = if cfg!(windows) {
             None
         } else {
-            // Frames cross from the capture's pipeline as GL textures.
-            #[cfg(target_os = "linux")]
-            let contexts = if encoder_info.shares_gl() {
-                crate::gl::shared_contexts()?
-            } else {
-                vec![]
-            };
-            #[cfg(not(target_os = "linux"))]
-            let contexts = vec![];
+            // Frames cross from the capture's pipeline on the GPU.
+            let contexts = encoder_info.shared_contexts()?;
             for c in &contexts {
                 pipeline.set_context(c);
             }
@@ -994,14 +987,7 @@ mod tests {
             true,
         )?;
         let frames = if via_capture && cfg!(not(windows)) {
-            #[cfg(target_os = "linux")]
-            let contexts = if cand.shares_gl() {
-                crate::gl::shared_contexts()?
-            } else {
-                vec![]
-            };
-            #[cfg(not(target_os = "linux"))]
-            let contexts = vec![];
+            let contexts = cand.shared_contexts()?;
             for c in &contexts {
                 pipeline.set_context(c);
             }
@@ -1148,14 +1134,7 @@ mod tests {
             true,
         )?;
         let pipeline = gst::Pipeline::new();
-        #[cfg(target_os = "linux")]
-        let contexts = if cand.shares_gl() {
-            crate::gl::shared_contexts()?
-        } else {
-            vec![]
-        };
-        #[cfg(not(target_os = "linux"))]
-        let contexts = vec![];
+        let contexts = cand.shared_contexts()?;
         for c in &contexts {
             pipeline.set_context(c);
         }
