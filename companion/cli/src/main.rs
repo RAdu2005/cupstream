@@ -96,9 +96,10 @@ struct PublishArgs {
     encoder: Option<String>,
     #[arg(long, value_enum, default_value_t = CodecArg::H264)]
     codec: CodecArg,
-    /// Video bitrate in kbit/s.
-    #[arg(long, default_value_t = 6000)]
-    bitrate: u32,
+    /// Video bitrate in kbit/s; default: automatic, from the size and
+    /// frame rate encoded, as in the app.
+    #[arg(long)]
+    bitrate: Option<u32>,
     #[arg(long, default_value_t = 60)]
     fps: u32,
     /// Scale to this height (e.g. 1080); default: the source's size.
@@ -493,12 +494,21 @@ async fn publish(server: &str, args: PublishArgs) -> anyhow::Result<()> {
             )?,
     };
 
+    // Automatic: until the first frame says how big the source is, the
+    // bitrate for --height (or 1080p) at 16:9.
+    let mut auto = args.bitrate.is_none().then(|| {
+        let h = args.height.unwrap_or(1080);
+        encoder::auto_bitrate(codec, h * 16 / 9, h, args.fps)
+    });
+    if let Some(kbps) = auto {
+        eprintln!("video bitrate: {kbps} kbit/s, automatic until the first frame");
+    }
     let mut publisher = Publisher::new(
         cap,
         audio,
         enc,
         VideoSettings {
-            bitrate_kbps: args.bitrate,
+            bitrate_kbps: args.bitrate.or(auto).unwrap_or_default(),
             fps: args.fps,
             height: args.height,
             keyframe_secs: args.keyframe_interval,
@@ -527,17 +537,23 @@ async fn publish(server: &str, args: PublishArgs) -> anyhow::Result<()> {
     let result = match args.change_after {
         Some(after) => {
             let after = Duration::from_secs(after);
-            match run_until_stopped(&publisher, Some(after)).await {
+            match run_until_stopped(&publisher, Some(after), auto.as_mut()).await {
                 Ok(true) => {
                     change(&mut publisher, &args, enc).await?;
-                    run_until_stopped(&publisher, deadline.map(|d| d.saturating_sub(after)))
-                        .await
-                        .map(|_| ())
+                    run_until_stopped(
+                        &publisher,
+                        deadline.map(|d| d.saturating_sub(after)),
+                        auto.as_mut(),
+                    )
+                    .await
+                    .map(|_| ())
                 }
                 other => other.map(|_| ()),
             }
         }
-        None => run_until_stopped(&publisher, deadline).await.map(|_| ()),
+        None => run_until_stopped(&publisher, deadline, auto.as_mut())
+            .await
+            .map(|_| ()),
     };
     // Stopping sends the WHIP DELETE, which ends the stream; ending it
     // through the API as well covers a pipeline that died without one.
@@ -580,8 +596,14 @@ async fn change(
 }
 
 /// Follows the pipeline until Ctrl+C, the duration, or an error; prints
-/// changes in captured audio. True when the duration ran out.
-async fn run_until_stopped(p: &Publisher, duration: Option<Duration>) -> anyhow::Result<bool> {
+/// changes in captured audio. With `auto` (the automatic bitrate in use),
+/// it follows the size and frame rate encoded. True when the duration ran
+/// out.
+async fn run_until_stopped(
+    p: &Publisher,
+    duration: Option<Duration>,
+    mut auto: Option<&mut u32>,
+) -> anyhow::Result<bool> {
     let bus = p.bus();
     let deadline = duration.map(|d| tokio::time::Instant::now() + d);
     let mut tick = tokio::time::interval(Duration::from_millis(100));
@@ -616,6 +638,15 @@ async fn run_until_stopped(p: &Publisher, duration: Option<Duration>) -> anyhow:
                 eprintln!("audio: {now}");
                 last_audio = now;
             }
+        }
+        if let Some(auto) = auto.as_deref_mut()
+            && let Some(kbps) = p.auto_bitrate()
+            && kbps != *auto
+        {
+            let (w, h) = p.encoded_size().unwrap_or_default();
+            eprintln!("video bitrate: {kbps} kbit/s, automatic for {w}x{h}");
+            p.set_bitrate(kbps);
+            *auto = kbps;
         }
         let low = p.low_state();
         if low != last_low {

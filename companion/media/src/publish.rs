@@ -304,6 +304,26 @@ impl Publisher {
         encoder::set_bitrate(&self.encoder, kbps);
     }
 
+    /// The size the stream is encoded at: None until the first frame fixed
+    /// it (see `lock_size`). Another source (`switch_capture`) changes it
+    /// with its first frame, the quality (`set_video`) at once; a resized
+    /// window does not.
+    pub fn encoded_size(&self) -> Option<(u32, u32)> {
+        encoded_size(&self.upload.by_name("size")?)
+    }
+
+    /// The automatic bitrate for the size and frame rate encoded now (see
+    /// [`encoder::auto_bitrate`]); None until the first frame.
+    pub fn auto_bitrate(&self) -> Option<u32> {
+        let (w, h) = self.encoded_size()?;
+        Some(encoder::auto_bitrate(
+            self.encoder_info.codec,
+            w,
+            h,
+            self.fps,
+        ))
+    }
+
     /// Shares another source while live, in the same session: viewers see
     /// the new source without reconnecting. The encoded size is fitted to
     /// the new source's first frame (and the stream's height), like the
@@ -561,6 +581,15 @@ fn copy_bin(desc: &str) -> anyhow::Result<gst::Bin> {
     Ok(bin)
 }
 
+/// The size the capsfilter `size` after the converter asks for: None
+/// until [`fit_size`] set it (the caps start with the height at most).
+pub(crate) fn encoded_size(size: &gst::Element) -> Option<(u32, u32)> {
+    let caps = size.property::<gst::Caps>("caps");
+    let s = caps.structure(0)?;
+    let (w, h) = (s.get::<i32>("width").ok()?, s.get::<i32>("height").ok()?);
+    Some((u32::try_from(w).ok()?, u32::try_from(h).ok()?))
+}
+
 /// Fixes the encoded size from the first frame's: the capsfilter `size`
 /// after the converter gets the size [`output_size`] computes, before the
 /// converter negotiates. Later, when a captured window is resized, its
@@ -620,6 +649,21 @@ mod tests {
         // An odd target height (cupstream-cli --height).
         assert_eq!(output_size(1920, 1080, Some(719)), (1278, 718));
         assert_eq!(output_size(1, 1, None), (2, 2));
+    }
+
+    #[test]
+    fn encoded_size_is_known_once_fitted() {
+        crate::init().unwrap();
+        let cand = Candidate::by_factory("x264enc").unwrap();
+        for (height, want) in [(None, (1706, 1066)), (Some(720), (1152, 720))] {
+            let upload =
+                gst::parse::bin_from_description(&cand.upload_description(height), true).unwrap();
+            let size = upload.by_name("size").unwrap();
+            assert_eq!(encoded_size(&size), None, "{height:?}");
+            let caps: gst::Caps = "video/x-raw,width=1707,height=1067".parse().unwrap();
+            assert!(fit_size(&size, &caps, height));
+            assert_eq!(encoded_size(&size), Some(want), "{height:?}");
+        }
     }
 
     /// A source of the given size through the capture tail, the copy
