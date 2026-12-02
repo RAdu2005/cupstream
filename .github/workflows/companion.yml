@@ -21,15 +21,21 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
-      - name: GStreamer and PipeWire development files
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev libgstreamer-plugins-bad1.0-dev \
-            gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-bad \
-            gstreamer1.0-plugins-ugly gstreamer1.0-libav gstreamer1.0-nice gstreamer1.0-pipewire \
-            libpipewire-0.3-dev libclang-dev pkg-config \
+      # GStreamer and PipeWire development files. Kept in the Actions cache:
+      # fetching them from Ubuntu's mirror takes 2 to over 10 minutes. The
+      # cache holds the versions of its first install, so bump `version` to
+      # take newer ones (or after changing the list). Install scripts run
+      # on restore too: some update system caches (librsvg's pixbuf loader).
+      - uses: awalsh128/cache-apt-pkgs-action@v1
+        with:
+          packages: >-
+            libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev libgstreamer-plugins-bad1.0-dev
+            gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-bad
+            gstreamer1.0-plugins-ugly gstreamer1.0-libav gstreamer1.0-nice gstreamer1.0-pipewire
+            libpipewire-0.3-dev libclang-dev pkg-config
             libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev
+          version: 1
+          execute_install_scripts: true
       - uses: jdx/mise-action@v5
         with:
           working_directory: companion
