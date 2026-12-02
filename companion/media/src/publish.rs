@@ -976,6 +976,162 @@ mod tests {
         assert!(tried > 0, "no encoder to test with");
     }
 
+    /// A capture of noise at 165 Hz as KWin announces it (framerate and
+    /// max-framerate 20624/125), through the frame clock and the chain the
+    /// publisher links (the copy when the encoder has one, the tee, the
+    /// queue, the converter, the encoder) at 60 fps, then at 30 as
+    /// `set_video` changes it while encoding. For each frame rate: the
+    /// encoder's input caps and the bitrate that comes out, in kbit/s.
+    fn encode_noise(cand: &'static Candidate, kbps: u32) -> anyhow::Result<Vec<(gst::Caps, u32)>> {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::time::{Duration, Instant};
+        crate::init()?;
+        let capture_bin = gst::parse::bin_from_description(
+            "videotestsrc is-live=true pattern=snow ! capsfilter caps=video/x-raw,format=BGRx,width=640,height=360,framerate=20624/125,max-framerate=20624/125",
+            true,
+        )?;
+        let pipeline = gst::Pipeline::new();
+        #[cfg(target_os = "linux")]
+        let contexts = if cand.shares_gl() {
+            crate::gl::shared_contexts()?
+        } else {
+            vec![]
+        };
+        #[cfg(not(target_os = "linux"))]
+        let contexts = vec![];
+        for c in &contexts {
+            pipeline.set_context(c);
+        }
+        let frames = FrameClock::new(
+            &capture_bin,
+            cand.capture_copy_description(),
+            cand.capture_caps(),
+            contexts,
+            60,
+            pipeline.bus().unwrap(),
+        )?;
+        let copy = cand.copy_description().map(copy_bin).transpose()?;
+        let tee = gst::ElementFactory::make("tee")
+            .property("allow-not-linked", true)
+            .build()?;
+        let queue = gst::ElementFactory::make("queue")
+            .property_from_str("leaky", "downstream")
+            .property("max-size-buffers", 2u32)
+            .property("max-size-time", 0u64)
+            .property("max-size-bytes", 0u32)
+            .build()?;
+        let upload = gst::parse::bin_from_description(&cand.upload_description(None), true)?;
+        let enc = cand.make(&encoder::Settings {
+            bitrate_kbps: kbps,
+            fps: 60,
+            keyframe_secs: 4,
+        })?;
+        let sink = gst::ElementFactory::make("fakesink")
+            .property("sync", false)
+            .build()?;
+        let source: gst::Element = frames.source.clone().upcast();
+        let chain = [
+            tee.clone(),
+            queue,
+            upload.clone().upcast(),
+            enc.clone(),
+            sink,
+        ];
+        pipeline.add(&source)?;
+        pipeline.add_many(&chain)?;
+        match &copy {
+            Some(c) => {
+                pipeline.add(c)?;
+                gst::Element::link_many([&source, c.upcast_ref(), &tee])?;
+            }
+            None => source.link(&tee)?,
+        }
+        gst::Element::link_many(&chain)?;
+        lock_size(
+            &upload.static_pad("sink").unwrap(),
+            upload.by_name("size").unwrap(),
+            None,
+        );
+        let bytes = Arc::new(AtomicU64::new(0));
+        let b = bytes.clone();
+        enc.static_pad("src")
+            .unwrap()
+            .add_probe(gst::PadProbeType::BUFFER, move |_, info| {
+                if let Some(buf) = info.buffer() {
+                    b.fetch_add(buf.size() as u64, Ordering::Relaxed);
+                }
+                gst::PadProbeReturn::Ok
+            });
+
+        pipeline.set_state(gst::State::Playing)?;
+        let result = (|| {
+            frames.start(&pipeline)?;
+            let mut out = vec![];
+            for fps in [60, 30] {
+                frames.set_fps(fps);
+                // Past the first keyframe, and the encoder's start again.
+                std::thread::sleep(Duration::from_millis(500));
+                let (before, since) = (bytes.load(Ordering::Relaxed), Instant::now());
+                std::thread::sleep(Duration::from_millis(1500));
+                let bits = (bytes.load(Ordering::Relaxed) - before) * 8;
+                if let Some(msg) = pipeline
+                    .bus()
+                    .unwrap()
+                    .pop_filtered(&[gst::MessageType::Error])
+                    && let gst::MessageView::Error(e) = msg.view()
+                {
+                    anyhow::bail!("{}", e.error());
+                }
+                let caps = enc
+                    .static_pad("sink")
+                    .and_then(|p| p.current_caps())
+                    .ok_or_else(|| anyhow::anyhow!("no caps"))?;
+                out.push((caps, (bits / since.elapsed().as_millis() as u64) as u32));
+            }
+            Ok(out)
+        })();
+        frames.stop();
+        let _ = pipeline.set_state(gst::State::Null);
+        result
+    }
+
+    /// Encoders budget the bits of each frame from the frame rate in their
+    /// caps: those must say the stream's, not the capture's, and follow it
+    /// when it changes while live, or a 165 Hz screen gets about 60/165 of
+    /// the bitrate. x264 and NVENC then deliver close to their bitrate
+    /// (x264 about 97% at 60 fps and 80% at 30 here, NVENC 113% at both,
+    /// against 36% and 18% for x264 with the capture's caps). OpenH264
+    /// overshoots on noise whatever its caps say.
+    #[test]
+    fn encoders_get_the_stream_frame_rate() {
+        crate::init().unwrap();
+        let mut tried = 0;
+        for name in ["x264enc", "openh264enc", "vah264enc", "nvh264enc"] {
+            let Some(cand) = Candidate::by_factory(name).filter(|c| c.probe().is_ok()) else {
+                continue;
+            };
+            tried += 1;
+            let got = encode_noise(cand, 2000).unwrap_or_else(|e| panic!("{name}: {e:#}"));
+            for ((caps, kbps), fps) in got.iter().zip([60, 30]) {
+                let s = caps.structure(0).unwrap();
+                assert_eq!(
+                    s.get::<gst::Fraction>("framerate").ok(),
+                    Some(gst::Fraction::new(fps, 1)),
+                    "{name}: {caps}"
+                );
+                assert!(!s.has_field("max-framerate"), "{name}: {caps}");
+                if ["x264enc", "nvh264enc"].contains(&name) {
+                    assert!(
+                        (1200..=2600).contains(kbps),
+                        "{name} at {fps} fps: {kbps} kbit/s"
+                    );
+                }
+            }
+        }
+        assert!(tried > 0, "no H.264 encoder to test with");
+    }
+
     #[test]
     fn odd_source_sizes_encode() {
         crate::init().unwrap();
