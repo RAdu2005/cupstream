@@ -42,6 +42,35 @@ pub fn watch(
         signaller.set_property("auth-token", t);
     }
     src.set_property("stun-server", None::<String>);
+    // For a stream without audio, MediaMTX answers with a silent PCMU track
+    // (browsers need one to show video) and refuses an offer whose audio
+    // section has no codec for it. whepclientsrc only offers Opus, so add
+    // PCMU to its audio transceiver.
+    signaller.connect("webrtcbin-ready", false, |args| {
+        let webrtcbin = args[2].get::<gst::Element>().expect("webrtcbin");
+        webrtcbin.connect("on-new-transceiver", false, |args| {
+            let transceiver = args[1]
+                .get::<gst_webrtc::WebRTCRTPTransceiver>()
+                .expect("transceiver");
+            if transceiver.property::<gst_webrtc::WebRTCKind>("kind")
+                == gst_webrtc::WebRTCKind::Audio
+                && let Some(mut caps) =
+                    transceiver.property::<Option<gst::Caps>>("codec-preferences")
+            {
+                caps.make_mut().append_structure(
+                    gst::Structure::builder("application/x-rtp")
+                        .field("media", "audio")
+                        .field("encoding-name", "PCMU")
+                        .field("clock-rate", 8000)
+                        .field("payload", 0)
+                        .build(),
+                );
+                transceiver.set_property("codec-preferences", caps);
+            }
+            None
+        });
+        None
+    });
     pipeline.add(&src)?;
 
     let video = Arc::new(AtomicU64::new(0));
