@@ -25,10 +25,11 @@ pub enum Upload {
     System,
     /// vapostproc into VA memory (VA-API).
     Va,
-    /// glupload and OpenGL conversion (NVENC on Linux). Not cudaupload and
-    /// cudaconvertscale: GStreamer has cudaconvertscale only where the CUDA
-    /// toolkit's runtime compiler (libnvrtc) is installed, which the driver
-    /// alone does not provide. nvh264enc takes GL memory directly.
+    /// OpenGL conversion (NVENC on Linux): the capture copies each frame
+    /// into a GL texture, which the encoder takes directly. Not cudaupload
+    /// and cudaconvertscale: GStreamer has cudaconvertscale only where the
+    /// CUDA toolkit's runtime compiler (libnvrtc) is installed, which the
+    /// driver alone does not provide.
     Gl,
     /// d3d11upload and d3d11convert (Windows hardware encoders).
     D3d11,
@@ -205,12 +206,19 @@ impl Candidate {
     /// itself (see `capture::open`): encoders that take frames in system
     /// memory get them in shared memory.
     pub fn copies_from_capture(&self) -> bool {
-        matches!(self.upload, Upload::System | Upload::Gl)
+        matches!(self.upload, Upload::System)
     }
 
-    /// The memory the capture should deliver frames in for this encoder:
-    /// DMA-BUF for VA-API (after `capture_copy_description`), system
-    /// memory for the others. Fixed here because the capture runs in a
+    /// Whether the capture's pipeline and the publishing pipeline must
+    /// share an OpenGL display and context: frames cross between them as
+    /// GL textures.
+    pub fn shares_gl(&self) -> bool {
+        matches!(self.upload, Upload::Gl)
+    }
+
+    /// The memory the capture should deliver frames in for this encoder
+    /// (after `capture_copy_description`): DMA-BUF for VA-API, GL textures
+    /// for NVENC on Linux, system memory for the others. Fixed here because the capture runs in a
     /// pipeline of its own (see `frames`) and cannot see the encoder.
     pub fn capture_caps(&self) -> gst::Caps {
         match self.upload {
@@ -218,7 +226,8 @@ impl Candidate {
             Upload::D3d11 => "video/x-raw(memory:D3D11Memory); video/x-raw"
                 .parse()
                 .expect("valid caps"),
-            Upload::System | Upload::Gl => "video/x-raw".parse().expect("valid caps"),
+            Upload::Gl => "video/x-raw(memory:GLMemory)".parse().expect("valid caps"),
+            Upload::System => "video/x-raw".parse().expect("valid caps"),
         }
     }
 
@@ -229,9 +238,19 @@ impl Candidate {
     /// 4). DMA-BUF rather than VA memory, because the publishing pipeline
     /// has a VA display of its own. vapostproc also makes the capture
     /// negotiate DMA-BUF, as it did feeding the encoder directly.
+    ///
+    /// For NVENC, glupload imports the compositor's DMA-BUF frame and
+    /// glshader draws it into a texture of its own (glcolorconvert alone
+    /// would pass an RGBA frame through, still the compositor's). The
+    /// texture stays on the GPU: NVIDIA's are tiled, which GStreamer does
+    /// not export as DMA-BUF, so it crosses as GL memory instead (see
+    /// `shares_gl`). Other sources (X11, the test source) are uploaded.
     pub fn capture_copy_description(&self) -> Option<&'static str> {
         match self.upload {
             Upload::Va => Some("vapostproc ! capsfilter caps=\"video/x-raw(memory:DMABuf)\""),
+            Upload::Gl => Some(
+                "glupload ! glcolorconvert ! glshader ! capsfilter caps=\"video/x-raw(memory:GLMemory),format=RGBA\"",
+            ),
             _ => None,
         }
     }

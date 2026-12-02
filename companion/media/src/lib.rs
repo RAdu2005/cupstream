@@ -7,6 +7,8 @@ pub mod audio;
 pub mod capture;
 pub mod encoder;
 mod frames;
+#[cfg(target_os = "linux")]
+mod gl;
 pub mod low;
 pub mod publish;
 pub mod watch;

@@ -119,10 +119,23 @@ impl Publisher {
         let frames = if cfg!(windows) {
             None
         } else {
+            // Frames cross from the capture's pipeline as GL textures.
+            #[cfg(target_os = "linux")]
+            let contexts = if encoder_info.shares_gl() {
+                crate::gl::shared_contexts()?
+            } else {
+                vec![]
+            };
+            #[cfg(not(target_os = "linux"))]
+            let contexts = vec![];
+            for c in &contexts {
+                pipeline.set_context(c);
+            }
             Some(FrameClock::new(
                 &capture.bin,
                 encoder_info.capture_copy_description(),
                 encoder_info.capture_caps(),
+                contexts,
                 video.fps,
                 pipeline.bus().expect("pipelines have a bus"),
             )?)
