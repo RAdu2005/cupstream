@@ -50,6 +50,32 @@ function tracksFor(want: Want): Tracks {
 /** How long a new version may take to show frames before it replaces the old one. */
 const SWITCH_WAIT_MS = 3000;
 
+/**
+ * How often the source's video is checked for decoded frames, and how many
+ * frames received without one decoded mean that this browser cannot decode
+ * it. That happens with a codec the server cannot tell apart: an H.264
+ * profile, which browsers do not negotiate but decode by what the stream
+ * really is.
+ */
+const DECODE_CHECK_MS = 2000;
+const UNDECODED_FRAMES = 60;
+
+/** The video frames a session received and decoded so far; null when the browser does not say. */
+async function videoFrames(peer: RTCPeerConnection) {
+  if (typeof peer.getStats !== 'function') return null;
+  try {
+    for (const s of (await peer.getStats()).values()) {
+      if (s.type === 'inbound-rtp' && s.kind === 'video') {
+        const { framesReceived: received, framesDecoded: decoded } = s as RTCInboundRtpStreamStats;
+        return typeof received === 'number' && typeof decoded === 'number' ? { received, decoded } : null;
+      }
+    }
+  } catch {
+    // closed meanwhile
+  }
+  return null;
+}
+
 /** Waits until the session's video receives media, for up to `ms`. */
 async function mediaArrives(stream: MediaStream, ms: number) {
   const track = stream.getVideoTracks?.()[0];
@@ -84,9 +110,12 @@ type Entry = {
   refusedQuality: Quality | null;
   /**
    * The video codec ("" when not known yet) the server said this browser
-   * cannot decode: the source is not tried again until the codec changes.
+   * cannot decode, or that it failed to decode: the source is not tried
+   * again until the codec changes or the stream goes live again.
    */
   codecRefused: string | null;
+  /** The source session whose decoded frames are being checked. */
+  decodeWatched: WhepSession | null;
   view: SessionView;
   busy: boolean;
   dirty: boolean;
@@ -111,8 +140,9 @@ type Entry = {
  * paused stream goes back to its source.
  *
  * A browser that cannot decode the source's video (AV1 on many phones) plays
- * the low-quality version, always H.264, alone; without one, it says why,
- * and plays it as soon as the stream has one.
+ * the low-quality version, always H.264 Constrained Baseline, alone; without
+ * one, it says why, and plays it as soon as the stream has one. It is known
+ * by the codec, or by the source's video arriving without a frame decoded.
  *
  * Without pausing on the server (an older media server), paused streams get
  * no session and watching opens one.
@@ -166,6 +196,7 @@ export class RoomSessions {
           wished: 'source',
           refusedQuality: null,
           codecRefused: null,
+          decodeWatched: null,
           view: { status: 'connecting', media: null, paused: ALL, quality: 'source' },
           busy: false,
           dirty: false,
@@ -175,7 +206,10 @@ export class RoomSessions {
         this.entries.set(s.id, e);
       }
       // A stream that comes back after reconnecting gets a fresh try.
-      if (s.state === 'live' && prev.get(s.id)?.state !== 'live') e.failed = false;
+      if (s.state === 'live' && prev.get(s.id)?.state !== 'live') {
+        e.failed = false;
+        e.codecRefused = null;
+      }
       const wished = this.qualities.get(s.id) ?? 'source';
       if (wished !== e.wished || s.lowQuality !== prev.get(s.id)?.lowQuality) e.refusedQuality = null;
       if (e.codecRefused !== null && e.codecRefused !== (s.videoCodec ?? '')) e.codecRefused = null;
@@ -226,6 +260,7 @@ export class RoomSessions {
         e.dirty = false;
         await this.step(e);
       }
+      this.watchDecoding(e);
       e.busy = false;
     })();
   }
@@ -237,6 +272,30 @@ export class RoomSessions {
     e.spare = null;
     e.paused = ALL;
     await Promise.all([session?.close(), spare?.close()]);
+  }
+
+  /**
+   * Checks that the source's video, once it plays, decodes: if frames keep
+   * arriving and none decodes, the source counts as one this browser cannot
+   * decode. Done once a frame decodes, or when the session goes.
+   */
+  private watchDecoding(e: Entry) {
+    const session = e.session;
+    if (!session || e.quality !== 'source' || e.paused.video || e.decodeWatched === session) return;
+    e.decodeWatched = session;
+    const check = async () => {
+      if (this.closed || e.session !== session) return;
+      // Paused video receives nothing: wait for it to play again.
+      const frames = e.paused.video ? { received: 0, decoded: 0 } : await videoFrames(session.peer);
+      if (!frames || frames.decoded > 0 || this.closed || e.session !== session) return;
+      if (frames.received >= UNDECODED_FRAMES && e.quality === 'source') {
+        e.codecRefused = this.streams.get(e.streamId)?.videoCodec ?? '';
+        this.kick(e);
+        return;
+      }
+      setTimeout(() => void check(), DECODE_CHECK_MS);
+    };
+    setTimeout(() => void check(), DECODE_CHECK_MS);
   }
 
   /** Whether this browser can decode the stream's source. */

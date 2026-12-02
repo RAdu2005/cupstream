@@ -18,4 +18,8 @@ test('names the codec and the streamer', () => {
     'This stream is in AV1, which this browser cannot play. Ask Alice to switch to H.264 or turn on the low-quality version.',
   );
   expect(unplayableMessage(undefined, 'Alice')).toMatch(/^This browser cannot play the video of this stream\. Ask Alice/);
+  // H.264 that this browser failed to decode (e.g. its profile): no other codec to suggest.
+  expect(unplayableMessage('h264', 'Alice')).toBe(
+    'This browser cannot play the video of this stream. Ask Alice to turn on the low-quality version.',
+  );
 });

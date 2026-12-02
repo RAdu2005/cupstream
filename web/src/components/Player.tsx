@@ -2,7 +2,7 @@ import clsx from 'clsx';
 import { Loader2, Maximize, Minimize, Pause, Play, Volume2, VolumeX, X } from 'lucide-react';
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import type { Stream } from '@/api/types.gen';
-import { CODEC_LABELS } from '@/lib/codecs';
+import { CODEC_LABELS, decodedEverywhere } from '@/lib/codecs';
 import { hasLow, type QualityChoice } from '@/lib/quality';
 import { UNSUPPORTED_CODEC, type SessionView } from '@/lib/roomSessions';
 
@@ -89,7 +89,8 @@ export function Player({ stream, session, muted, volume, paused, compact, badge,
   const low = session?.quality === 'low';
   // Only the low-quality version plays when this browser cannot decode the source.
   const sourceUnplayable = !!session?.sourceUnplayable;
-  const codec = stream.videoCodec && CODEC_LABELS[stream.videoCodec];
+  // Not for H.264: the codec is not what this browser lacks.
+  const codec = stream.videoCodec && !decodedEverywhere(stream.videoCodec) && CODEC_LABELS[stream.videoCodec];
   return (
     <div
       ref={box}

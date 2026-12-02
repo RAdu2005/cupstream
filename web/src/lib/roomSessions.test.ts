@@ -20,10 +20,14 @@ const stream = (id: string, state: Stream['state'] = 'live', lowQuality: Stream[
 
 type Call = { url?: string; action?: string; tracks?: Tracks; closed?: string };
 
+type Frames = { received: number; decoded: number };
+
 /** A fake WHEP client that records what the manager asks the server. */
 function fakeServer() {
   const calls: Call[] = [];
   const refuse = new Map<string, ApiError>();
+  /** The video frames each session ("a", "a low") reports in its statistics. */
+  const frames = new Map<string, Frames>();
   let openError: ApiError | null = null;
   const open = vi.fn(async (url: string) => {
     if (openError) {
@@ -35,7 +39,14 @@ function fakeServer() {
     const id = /streams\/(\w+)\//.exec(url)![1] + (url.includes('quality=low') ? ' low' : '');
     const session: WhepSession = {
       stream: {} as MediaStream,
-      peer: {} as RTCPeerConnection,
+      peer: {
+        getStats: async () => {
+          const f = frames.get(id);
+          if (!f) return new Map();
+          const video = { type: 'inbound-rtp', kind: 'video', framesReceived: f.received, framesDecoded: f.decoded };
+          return new Map([['v', video]]);
+        },
+      } as unknown as RTCPeerConnection,
       control: async (action, tracks) => {
         const err = refuse.get(action);
         if (err) throw err;
@@ -49,6 +60,7 @@ function fakeServer() {
     open,
     calls,
     refuse,
+    frames,
     failNextOpen: (e: ApiError) => (openError = e),
   };
 }
@@ -353,4 +365,88 @@ test('switching to a source the server refuses for its codec keeps the low-quali
   await settle();
   expect(srv.calls).toEqual([]);
   expect(s.getSnapshot().a!).toMatchObject({ status: 'ready', quality: 'low', sourceUnplayable: true, error: undefined });
+});
+
+const h264 = (id: string, lowQuality: Stream['lowQuality']): Stream => ({
+  ...stream(id, 'live', lowQuality),
+  videoCodec: 'h264',
+});
+
+test('a source whose video arrives but never decodes gives way to the low-quality version', async () => {
+  vi.useFakeTimers();
+  try {
+    const srv = fakeServer();
+    const s = new RoomSessions(srv.open);
+    s.update([h264('a', 'sent')], { a: 'playing' });
+    await settle();
+    expect(srv.calls.map(path)).toEqual(['/api/streams/a/whep?quality=&paused=']);
+
+    // A few frames without a decoded one, e.g. a lossy start: wait.
+    srv.calls.length = 0;
+    srv.frames.set('a', { received: 10, decoded: 0 });
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(srv.calls).toEqual([]);
+
+    // Frames keep coming and none decodes (an H.264 profile this browser lacks).
+    srv.frames.set('a', { received: 80, decoded: 0 });
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(srv.calls.map((c) => c.closed ?? path(c))).toEqual(['/api/streams/a/whep?quality=low&paused=', 'a']);
+    expect(s.getSnapshot().a!).toMatchObject({ status: 'ready', quality: 'low', sourceUnplayable: true });
+
+    // Asking for the source again does not reopen it.
+    srv.calls.length = 0;
+    s.update([h264('a', 'sent')], { a: 'playing' }, { a: 'source' });
+    await settle();
+    expect(srv.calls).toEqual([]);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test('a source that does not decode, without a low-quality version, says so', async () => {
+  vi.useFakeTimers();
+  try {
+    const srv = fakeServer();
+    const s = new RoomSessions(srv.open);
+    s.update([h264('a', 'none')], { a: 'playing' });
+    await settle();
+    srv.frames.set('a', { received: 120, decoded: 0 });
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(srv.calls.at(-1)).toEqual({ closed: 'a' });
+    expect(s.getSnapshot().a!).toMatchObject({ status: 'error', code: 'unsupported_codec', media: null });
+    expect(s.getSnapshot().a!.error).toBe(
+      'This browser cannot play the video of this stream. Ask Alice to turn on the low-quality version.',
+    );
+
+    // The stream comes back (a new publisher may send another profile): tried again.
+    srv.calls.length = 0;
+    s.update([{ ...h264('a', 'none'), state: 'reconnecting' }], { a: 'playing' });
+    s.update([h264('a', 'none')], { a: 'playing' });
+    await settle();
+    expect(srv.calls.map(path)).toEqual(['/api/streams/a/whep?quality=&paused=']);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test('a source that decodes, or is paused, is left alone', async () => {
+  vi.useFakeTimers();
+  try {
+    const srv = fakeServer();
+    const s = new RoomSessions(srv.open);
+    s.update([h264('a', 'sent'), h264('b', 'sent')], { a: 'playing', b: 'paused' });
+    await settle();
+    srv.calls.length = 0;
+    srv.frames.set('a', { received: 120, decoded: 118 });
+    // A paused session's statistics do not count (here they would).
+    srv.frames.set('b', { received: 120, decoded: 0 });
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(srv.calls).toEqual([]);
+    for (const id of ['a', 'b']) {
+      expect(s.getSnapshot()[id]!.quality).toBe('source');
+      expect(s.getSnapshot()[id]!.sourceUnplayable).toBeFalsy();
+    }
+  } finally {
+    vi.useRealTimers();
+  }
 });

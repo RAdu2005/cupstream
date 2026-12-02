@@ -12,7 +12,7 @@ use gst::prelude::*;
 
 use crate::audio::AudioCapture;
 use crate::capture::Capture;
-use crate::encoder::{self, Candidate, Codec};
+use crate::encoder::{self, Candidate, Codec, Profile};
 use crate::frames::FrameClock;
 use crate::low::{LowCtl, LowSettings, LowState};
 
@@ -99,7 +99,7 @@ impl Publisher {
             keyframe_secs: video.keyframe_secs,
         })?;
         let caps = gst::ElementFactory::make("capsfilter")
-            .property("caps", encoder_info.output_caps())
+            .property("caps", encoder_info.output_caps(Profile::Best))
             .build()?;
         let parse = match encoder_info.codec {
             Codec::H264 => gst::ElementFactory::make("h264parse")
@@ -697,7 +697,7 @@ mod tests {
             keyframe_secs: 1,
         })?;
         let caps = gst::ElementFactory::make("capsfilter")
-            .property("caps", cand.output_caps())
+            .property("caps", cand.output_caps(Profile::Best))
             .build()?;
         let parse = gst::ElementFactory::make("h264parse").build()?;
         let sink = gst::ElementFactory::make("appsink").build()?;

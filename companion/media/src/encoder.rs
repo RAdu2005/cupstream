@@ -17,6 +17,18 @@ pub enum Codec {
     Av1,
 }
 
+/// The H.264 profile to encode in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Profile {
+    /// High where the encoder offers it, else Main or Constrained
+    /// Baseline: High's CABAC and 8x8 transforms give a better picture at
+    /// the same bitrate. The stream itself.
+    Best,
+    /// Constrained Baseline, the profile every WebRTC endpoint must
+    /// decode: the low-quality version.
+    Compatible,
+}
+
 /// How frames reach an encoder: the converter that uploads and converts
 /// them, so hardware encoders get GPU memory without a copy through the CPU.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -271,16 +283,41 @@ impl Candidate {
         }
     }
 
-    /// The caps the encoder's output is restricted to. H.264 without
-    /// B-frames, preferring High, then Main, then Constrained Baseline
-    /// (OpenH264 only does the last); MediaMTX accepts all three.
-    pub fn output_caps(&self) -> gst::Caps {
-        match self.codec {
-            Codec::H264 => "video/x-h264,stream-format=byte-stream,alignment=au,profile=(string){ high, main, constrained-baseline }"
+    /// The caps the encoder's output is restricted to: H.264 without
+    /// B-frames in `profile`, or AV1. MediaMTX accepts every H.264 profile
+    /// here and relays it as it is (docs/low-quality.md#video-codecs).
+    pub fn output_caps(&self, profile: Profile) -> gst::Caps {
+        let base = "video/x-h264,stream-format=byte-stream,alignment=au";
+        match (self.codec, profile) {
+            (Codec::Av1, _) => "video/x-av1".parse().expect("valid caps"),
+            (Codec::H264, Profile::Compatible) => format!("{base},profile=constrained-baseline")
                 .parse()
                 .expect("valid caps"),
-            Codec::Av1 => "video/x-av1".parse().expect("valid caps"),
+            // One profile, not a list in order of preference: given a
+            // list, NVENC takes Constrained Baseline whatever the order.
+            (Codec::H264, Profile::Best) if self.offers_high() => {
+                format!("{base},profile=high").parse().expect("valid caps")
+            }
+            (Codec::H264, Profile::Best) => {
+                format!("{base},profile=(string){{ main, constrained-baseline }}")
+                    .parse()
+                    .expect("valid caps")
+            }
         }
+    }
+
+    /// Whether the encoder's output template offers the High profile. The
+    /// VA-API and NVENC plugins register their templates from what the GPU
+    /// and driver support.
+    fn offers_high(&self) -> bool {
+        let high = gst::Caps::builder("video/x-h264")
+            .field("profile", "high")
+            .build();
+        gst::ElementFactory::find(self.factory).is_some_and(|f| {
+            f.static_pad_templates()
+                .iter()
+                .any(|t| t.direction() == gst::PadDirection::Src && t.caps().can_intersect(&high))
+        })
     }
 
     /// Creates the encoder element, configured for live streaming.
@@ -292,8 +329,9 @@ impl Candidate {
         Ok(enc)
     }
 
-    /// Encodes test frames through the same converter until the first
-    /// encoded frame comes out, to check the encoder works on this machine.
+    /// Encodes test frames through the same converter, into the stream's
+    /// caps, until the first encoded frame comes out, to check the encoder
+    /// works on this machine.
     /// A driver that blocks (seen with hardware encoders on machines
     /// without the GPU) is given up on after 15 seconds; its thread is left
     /// behind rather than blocking the caller.
@@ -314,9 +352,10 @@ impl Candidate {
 
     fn run_probe(&self) -> anyhow::Result<()> {
         let desc = format!(
-            "videotestsrc is-live=true ! video/x-raw,width=640,height=360,framerate=30/1 ! {} ! {} name=enc ! fakesink name=out",
+            "videotestsrc is-live=true ! video/x-raw,width=640,height=360,framerate=30/1 ! {} ! {} name=enc ! capsfilter caps=\"{}\" ! fakesink name=out",
             self.upload_description(None),
-            self.factory
+            self.factory,
+            self.output_caps(Profile::Best)
         );
         let pipeline = gst::parse::launch(&desc)?
             .downcast::<gst::Pipeline>()
@@ -682,5 +721,76 @@ mod tests {
         assert_eq!(auto_bitrate(Codec::H264, 3840, 2160, 120), 16000);
         assert_eq!(auto_bitrate(Codec::H264, 7680, 4320, 60), 16000);
         assert_eq!(auto_bitrate(Codec::Av1, 7680, 4320, 60), 10700);
+    }
+
+    /// The H.264 profile the encoder's output really has (from its SPS),
+    /// encoding through the stream's converter into `profile`'s caps.
+    fn encoded_profile(cand: &Candidate, profile: Profile) -> anyhow::Result<String> {
+        let desc = format!(
+            "videotestsrc num-buffers=10 ! video/x-raw,width=640,height=360,framerate=30/1 ! {} ! {} name=enc ! capsfilter caps=\"{}\" ! h264parse ! appsink name=out",
+            cand.upload_description(None),
+            cand.factory,
+            cand.output_caps(profile)
+        );
+        let pipeline = gst::parse::launch(&desc)?
+            .downcast::<gst::Pipeline>()
+            .map_err(|_| anyhow!("not a pipeline"))?;
+        let enc = pipeline.by_name("enc").expect("named in the description");
+        configure(
+            &enc,
+            &Settings {
+                bitrate_kbps: 1000,
+                fps: 30,
+                keyframe_secs: 1,
+            },
+        );
+        let sink = pipeline
+            .by_name("out")
+            .expect("named in the description")
+            .downcast::<gst_app::AppSink>()
+            .map_err(|_| anyhow!("not an appsink"))?;
+        pipeline.set_state(gst::State::Playing)?;
+        let sample = sink.try_pull_sample(gst::ClockTime::from_seconds(10));
+        let _ = pipeline.set_state(gst::State::Null);
+        let caps = sample
+            .as_ref()
+            .and_then(|s| s.caps())
+            .ok_or_else(|| anyhow!("no frame"))?;
+        Ok(caps
+            .structure(0)
+            .and_then(|s| s.get::<String>("profile").ok())
+            .unwrap_or_default())
+    }
+
+    /// The stream is High where the encoder offers it, and the low-quality
+    /// version Constrained Baseline. Given a list of profiles, NVENC took
+    /// Constrained Baseline for both.
+    #[test]
+    fn h264_profiles() {
+        crate::init().unwrap();
+        let mut tried = 0;
+        for name in ["x264enc", "openh264enc", "vah264enc", "nvh264enc"] {
+            let Some(cand) = Candidate::by_factory(name).filter(|c| c.probe().is_ok()) else {
+                continue;
+            };
+            tried += 1;
+            // OpenH264's High is Constrained High: no B-frames, which the
+            // stream has none of anyway.
+            let best: &[&str] = if cand.offers_high() {
+                &["high", "constrained-high"]
+            } else {
+                &["main", "constrained-baseline"]
+            };
+            let got = encoded_profile(cand, Profile::Best)
+                .unwrap_or_else(|e| panic!("{name} for the stream: {e:#}"));
+            assert!(best.contains(&got.as_str()), "{name} for the stream: {got}");
+            let got = encoded_profile(cand, Profile::Compatible)
+                .unwrap_or_else(|e| panic!("{name} for the low-quality version: {e:#}"));
+            assert_eq!(
+                got, "constrained-baseline",
+                "{name} for the low-quality version"
+            );
+        }
+        assert!(tried > 0, "no H.264 encoder to test with");
     }
 }
