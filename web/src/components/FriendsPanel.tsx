@@ -19,7 +19,7 @@ import {
 } from '@/api/friends';
 import type { LiveFriend, User, UserRelation } from '@/api/types.gen';
 import { AllowInRoomButton } from '@/components/AllowFriends';
-import { Button, Input } from '@/components/ui';
+import { Button, InfoTip, Input } from '@/components/ui';
 
 /** The search parameter that opens the friends panel over the current page. */
 const PARAM = 'friends';
@@ -105,12 +105,12 @@ export function FriendsPanel() {
   );
 }
 
-function Section({ title, description, children }: { title: string; description?: string; children: ReactNode }) {
+function Section({ title, info, children }: { title: string; info?: ReactNode; children: ReactNode }) {
   return (
     <section className="space-y-3 p-4">
-      <div className="space-y-1">
+      <div className="flex items-center gap-1.5">
         <h3 className="text-sm font-bold">{title}</h3>
-        {description && <p className="text-xs text-muted">{description}</p>}
+        {info && <InfoTip>{info}</InfoTip>}
       </div>
       {children}
     </section>
@@ -160,7 +160,7 @@ function AddFriend() {
   }
 
   return (
-    <Section title="Add a friend" description="Enter their exact CupStream handle. They see your request and can accept it.">
+    <Section title="Add a friend">
       <form onSubmit={submit} className="flex gap-2">
         <Input
           value={input}
@@ -289,10 +289,7 @@ function FriendList() {
   const list = friends.data?.friends ?? [];
 
   return (
-    <Section
-      title="Your friends"
-      description="Friends see when you go live in a room they may enter. Allow them into your room in one click."
-    >
+    <Section title="Your friends">
       {friends.data && list.length === 0 && <p className="text-sm text-muted">No friends yet. Add someone above.</p>}
       <ul className="divide-y divide-line" aria-label="Friends">
         {list.map(({ user, since }) => {
@@ -356,7 +353,7 @@ function Suggestions() {
   return (
     <Section
       title="People you may know"
-      description="CupStream users on your Discord servers. Choose which servers suggest people in Settings."
+      info="CupStream users on your Discord servers. Choose which servers suggest people in Settings."
     >
       {!hasDiscord && (
         <p className="text-sm text-muted">
@@ -390,7 +387,7 @@ function Blocked() {
   if (!blocked.data?.length) return null;
 
   return (
-    <Section title="Blocked" description="They cannot find you by your handle or send you friend requests.">
+    <Section title="Blocked" info="They cannot find you by your handle or send you friend requests.">
       <ul className="divide-y divide-line">
         {blocked.data.map((user) => (
           <Row key={user.id} user={user}>

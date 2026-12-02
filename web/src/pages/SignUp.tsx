@@ -1,8 +1,8 @@
-import { useState, type FormEvent } from 'react';
+import { useId, useState, type FormEvent } from 'react';
 import { Link, Navigate, useNavigate, useSearchParams } from 'react-router';
 import { useCancelSignUp, useHandleCheck, useMe, usePendingSignUp, useSignUp } from '@/api/auth';
 import type { PendingSignUp } from '@/api/types.gen';
-import { Button, Card, Input } from '@/components/ui';
+import { Button, Card, Field, Input } from '@/components/ui';
 import { providerLabel } from '@/lib/labels';
 import { safeNext } from './Login';
 
@@ -42,6 +42,7 @@ function SignUpForm({ pending, next }: { pending: PendingSignUp; next: string })
   const signUp = useSignUp();
   const cancel = useCancelSignUp();
   const navigate = useNavigate();
+  const handleId = useId();
 
   function submit(e: FormEvent) {
     e.preventDefault();
@@ -58,9 +59,13 @@ function SignUpForm({ pending, next }: { pending: PendingSignUp; next: string })
         </p>
       </div>
       <div className="space-y-1.5">
-        <label className="block space-y-1.5">
-          <span className="text-sm font-medium">Handle</span>
+        <Field
+          label="Handle"
+          htmlFor={handleId}
+          info="Friends find you by your handle. You can change it once a week; your room's link changes with it."
+        >
           <Input
+            id={handleId}
             value={handle}
             onChange={(e) => setHandle(e.target.value.toLowerCase())}
             maxLength={32}
@@ -68,7 +73,7 @@ function SignUpForm({ pending, next }: { pending: PendingSignUp; next: string })
             autoFocus
             required
           />
-        </label>
+        </Field>
         <p className={`text-xs ${check?.error ? 'text-danger' : 'text-muted'}`}>
           {check?.error ?? `Your room: ${window.location.host}/r/${handle.trim() || '…'}`}
         </p>
@@ -77,9 +82,6 @@ function SignUpForm({ pending, next }: { pending: PendingSignUp; next: string })
         <span className="text-sm font-medium">Display name</span>
         <Input value={name} onChange={(e) => setName(e.target.value)} maxLength={48} required />
       </label>
-      <p className="text-xs text-muted">
-        Friends find you by your handle. You can change it once a week; your room's link changes with it.
-      </p>
       {signUp.error && <p className="text-sm text-danger">{signUp.error.message}</p>}
       <div className="flex items-center gap-3">
         <Button type="submit" disabled={signUp.isPending || !handle.trim() || !name.trim() || check?.available === false}>

@@ -1,5 +1,5 @@
-import { useEffect, useState, type ReactNode } from 'react';
-import { Button, Card, Input } from '@web/components/ui';
+import { useEffect, useId, useState } from 'react';
+import { Button, Card, Field, InfoTip, Input } from '@web/components/ui';
 import { commands, errorMessage, events, type Account, type EncoderList, type Settings, type Status } from './api';
 
 export const presets: [Settings['preset'], string][] = [
@@ -18,6 +18,7 @@ export function SettingsView({ status, onBack }: { status: Status; onBack: () =>
   const [encoders, setEncoders] = useState<EncoderList | null>(null);
   const [account, setAccount] = useState<Account | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const codecId = useId();
 
   useEffect(() => {
     void commands.getSettings().then(setSettings);
@@ -70,7 +71,7 @@ export function SettingsView({ status, onBack }: { status: Status; onBack: () =>
             ))}
           </select>
         </Field>
-        <Field label="Bitrate (kbit/s, empty for automatic)">
+        <Field label="Bitrate (kbit/s)">
           <Input
             type="number"
             min={500}
@@ -80,8 +81,13 @@ export function SettingsView({ status, onBack }: { status: Status; onBack: () =>
             placeholder="Automatic"
           />
         </Field>
-        <Field label="Codec">
+        <Field
+          label="Codec"
+          htmlFor={codecId}
+          info="AV1 looks sharper at the same bitrate, but older iPhones, iPads and Macs cannot play it. Keep “Send a low-quality version” on so they can watch that instead."
+        >
           <select
+            id={codecId}
             className={select}
             value={settings.codec}
             onChange={(e) => update({ codec: e.target.value as Settings['codec'], encoder: null })}
@@ -96,12 +102,8 @@ export function SettingsView({ status, onBack }: { status: Status; onBack: () =>
             </option>
           </select>
         </Field>
-        {settings.codec === 'av1' && (
-          <p className="text-xs text-muted">
-            {noAv1
-              ? 'This computer cannot encode AV1, so going live sends H.264.'
-              : 'Older iPhones, iPads and Macs cannot play AV1. Keep “Send a low-quality version” on so they can watch that instead.'}
-          </p>
+        {settings.codec === 'av1' && noAv1 && (
+          <p className="text-xs text-muted">This computer cannot encode AV1, so going live sends H.264.</p>
         )}
         <Field label="Encoder">
           <select className={select} value={settings.encoder ?? ''} onChange={(e) => update({ encoder: e.target.value || null })}>
@@ -137,28 +139,28 @@ export function SettingsView({ status, onBack }: { status: Status; onBack: () =>
             {encoders?.checking ? 'Checking encoders…' : 'Check encoders again'}
           </button>
         </div>
-        <label className="flex items-start gap-2 text-sm">
-          <input
-            type="checkbox"
-            className="mt-0.5 accent-accent"
-            checked={settings.lowQuality}
-            onChange={(e) => update({ lowQuality: e.target.checked })}
-          />
-          <span>
+        <div className="flex items-center gap-1.5">
+          <label className="flex items-center gap-2 text-sm">
+            <input
+              type="checkbox"
+              className="accent-accent"
+              checked={settings.lowQuality}
+              onChange={(e) => update({ lowQuality: e.target.checked })}
+            />
             <span className="font-medium">Send a low-quality version</span>
-            <span className="block text-xs text-muted">
-              A second, 720p version for viewers on slow connections, when the server takes one. It uses a little more
-              upload (about 1.2 Mbit/s).
-            </span>
-          </span>
-        </label>
+          </label>
+          <InfoTip>
+            A second, 720p version for viewers on slow connections, when the server takes one. It uses a little more upload
+            (about 1.2 Mbit/s).
+          </InfoTip>
+        </div>
       </Card>
 
       <Card className="space-y-3 p-4">
         <Field label="Audio">
           <select className={select} value={settings.audio} onChange={(e) => update({ audio: e.target.value as Settings['audio'] })}>
-            <option value="exceptDiscord">Everything except Discord</option>
             <option value="everything">Everything</option>
+            <option value="exceptDiscord">Everything except Discord</option>
             <option value="app">One application</option>
             <option value="none">None</option>
           </select>
@@ -168,9 +170,6 @@ export function SettingsView({ status, onBack }: { status: Status; onBack: () =>
             <Input value={settings.audioApp} onChange={(e) => update({ audioApp: e.target.value })} placeholder="e.g. spotify" />
           </Field>
         )}
-        <p className="text-xs text-muted">
-          Only the Discord desktop app can be left out; Discord in a browser tab is heard with the browser.
-        </p>
       </Card>
 
       {account && (
@@ -220,14 +219,5 @@ export function SettingsView({ status, onBack }: { status: Status; onBack: () =>
         </div>
       </Card>
     </div>
-  );
-}
-
-function Field({ label, children }: { label: string; children: ReactNode }) {
-  return (
-    <label className="block space-y-1.5">
-      <span className="text-sm font-medium">{label}</span>
-      {children}
-    </label>
   );
 }

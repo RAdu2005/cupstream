@@ -1,5 +1,5 @@
 import { Copy, Monitor, RefreshCw, X } from 'lucide-react';
-import { useEffect, useState, type FormEvent, type ReactNode } from 'react';
+import { useEffect, useId, useState, type FormEvent, type ReactNode } from 'react';
 import { Link, Navigate, useSearchParams } from 'react-router';
 import {
   useAccount,
@@ -19,7 +19,7 @@ import { useAuthProviders, useHandleCheck, useMe } from '@/api/auth';
 import { useAllowed, useBans, useRemoveAllowed, useRoom, useSetAllowed, useUnban, useUpdateRoom } from '@/api/rooms';
 import type { Account, AuthProvider, Visibility } from '@/api/types.gen';
 import { AllowFriends } from '@/components/AllowFriends';
-import { Button, Card, Input } from '@/components/ui';
+import { Button, Card, Field, InfoTip, Input } from '@/components/ui';
 import { oauthErrors, providerLabel, visibilityLabel } from '@/lib/labels';
 
 export function Settings() {
@@ -61,12 +61,12 @@ export function Settings() {
   );
 }
 
-function Section({ title, description, children }: { title: string; description?: string; children: ReactNode }) {
+function Section({ title, info, children }: { title: string; info?: ReactNode; children: ReactNode }) {
   return (
     <Card className="space-y-4">
-      <div className="space-y-1">
+      <div className="flex items-center gap-1.5">
         <h2 className="font-bold">{title}</h2>
-        {description && <p className="text-sm text-muted">{description}</p>}
+        {info && <InfoTip>{info}</InfoTip>}
       </div>
       {children}
     </Card>
@@ -83,6 +83,7 @@ function Profile({ account }: { account: Account }) {
   const check = useHandleCheck(handle, !changing);
   // Within the week only switching back to the previous handle is allowed.
   const locked = !!rules.nextChangeAt && handle.trim() !== rules.previous;
+  const handleId = useId();
 
   function submit(e: FormEvent) {
     e.preventDefault();
@@ -92,41 +93,41 @@ function Profile({ account }: { account: Account }) {
   return (
     <Section title="Profile">
       <form onSubmit={submit} className="grid gap-3 sm:grid-cols-2">
-        <label className="space-y-1.5">
-          <span className="text-sm font-medium">Display name</span>
+        <Field label="Display name">
           <Input value={name} onChange={(e) => setName(e.target.value)} maxLength={48} />
-        </label>
+        </Field>
         <div className="space-y-1.5">
-          <label className="block space-y-1.5">
-            <span className="text-sm font-medium">Handle</span>
-            <Input value={handle} onChange={(e) => setHandle(e.target.value.toLowerCase())} maxLength={32} />
-          </label>
+          <Field
+            label="Handle"
+            htmlFor={handleId}
+            info="Your handle is your room's link: changing it changes the link, and the old one stops working. You can change it once a week."
+          >
+            <Input id={handleId} value={handle} onChange={(e) => setHandle(e.target.value.toLowerCase())} maxLength={32} />
+          </Field>
           <p className={`text-xs ${changing && check?.error ? 'text-danger' : 'text-muted'}`}>
             {changing && check?.error
               ? check.error
               : `Your room: ${window.location.host}/r/${handle.trim() || '…'}`}
           </p>
         </div>
-        <div className="space-y-1 text-xs text-muted sm:col-span-2">
-          <p>
-            Your handle is your room's link: changing it changes the link, and the old one stops working. You can
-            change it once a week.
-          </p>
-          {rules.nextChangeAt && (
-            <p>You can change your handle again on {new Date(rules.nextChangeAt * 1000).toLocaleString()}.</p>
-          )}
-          {rules.previous && rules.previousUntil && (
-            <p>
-              @{rules.previous} stays yours until {new Date(rules.previousUntil * 1000).toLocaleString()}; switching back
-              to it before then undoes the change.{' '}
-              {handle !== rules.previous && (
-                <button type="button" className="text-accent hover:underline" onClick={() => setHandle(rules.previous!)}>
-                  Switch back
-                </button>
-              )}
-            </p>
-          )}
-        </div>
+        {(rules.nextChangeAt || rules.previous) && (
+          <div className="space-y-1 text-xs text-muted sm:col-span-2">
+            {rules.nextChangeAt && (
+              <p>You can change your handle again on {new Date(rules.nextChangeAt * 1000).toLocaleString()}.</p>
+            )}
+            {rules.previous && rules.previousUntil && (
+              <p>
+                @{rules.previous} stays yours until {new Date(rules.previousUntil * 1000).toLocaleString()}; switching back
+                to it before then undoes the change.{' '}
+                {handle !== rules.previous && (
+                  <button type="button" className="text-accent hover:underline" onClick={() => setHandle(rules.previous!)}>
+                    Switch back
+                  </button>
+                )}
+              </p>
+            )}
+          </div>
+        )}
         <div className="flex items-center gap-3 sm:col-span-2">
           <Button
             type="submit"
@@ -150,7 +151,7 @@ function SignInMethods({ account }: { account: Account }) {
   const shown = [...new Set<AuthProvider>([...available, ...account.identities.map((i) => i.provider)])];
 
   return (
-    <Section title="Sign-in methods" description="Link Discord to use CupStream in your Discord voice channels.">
+    <Section title="Sign-in methods" info="Link Discord to use CupStream in your Discord voice channels.">
       <ul className="divide-y divide-line">
         {shown.map((p) => (
           <li key={p} className="flex items-center justify-between gap-3 py-2.5 first:pt-0 last:pb-0">
@@ -217,7 +218,7 @@ function Streaming({ account }: { account: Account }) {
   const s = account.settings;
 
   return (
-    <Section title="Streaming" description="Where your streams go when you go live.">
+    <Section title="Streaming">
       <fieldset className="space-y-2">
         <legend className="mb-1 text-sm font-medium">Start mode</legend>
         <Radio
@@ -225,22 +226,24 @@ function Streaming({ account }: { account: Account }) {
           checked={s.startMode === 'discord_auto'}
           onChange={() => settings.mutate({ ...s, startMode: 'discord_auto' })}
           label="Discord (auto)"
-          hint="Stream into your Discord voice channel's room when you are in one; otherwise you are offered your link room."
+          info="Stream into your Discord voice channel's room when you are in one; otherwise you are offered your link room."
         />
         <Radio
           name="start-mode"
           checked={s.startMode === 'link'}
           onChange={() => settings.mutate({ ...s, startMode: 'link' })}
           label="Link room"
-          hint="Always stream into your own link room."
         />
       </fieldset>
 
       <div className="space-y-3 border-t border-line pt-4">
-        <h3 className="text-sm font-medium">OBS</h3>
+        <div className="flex items-center gap-1.5">
+          <h3 className="text-sm font-medium">OBS</h3>
+          <InfoTip>Use H.264 or AV1 with B-frames off and a 1–2 second keyframe interval.</InfoTip>
+        </div>
         <p className="text-sm text-muted">
-          In OBS, open Settings → Stream, choose the <strong>WHIP</strong> service and enter this server URL and your
-          stream key as the Bearer token. Use H.264 or AV1 with B-frames off and a 1–2 second keyframe interval.
+          In OBS, under Settings → Stream, choose <strong>WHIP</strong>, paste the server and use your stream key as the
+          Bearer token.
         </p>
         {key.data && <CopyField label="Server" value={key.data.whipUrl} />}
         {regenerate.data ? (
@@ -281,15 +284,15 @@ function Streaming({ account }: { account: Account }) {
   );
 }
 
-function Radio(props: { name: string; checked: boolean; onChange: () => void; label: string; hint?: string }) {
+function Radio(props: { name: string; checked: boolean; onChange: () => void; label: string; info?: string }) {
   return (
-    <label className="flex cursor-pointer items-start gap-2.5 text-sm">
-      <input type="radio" className="mt-1 accent-accent" name={props.name} checked={props.checked} onChange={props.onChange} />
-      <span>
+    <div className="flex items-center gap-1.5">
+      <label className="flex cursor-pointer items-center gap-2.5 text-sm">
+        <input type="radio" className="accent-accent" name={props.name} checked={props.checked} onChange={props.onChange} />
         <span className="font-medium">{props.label}</span>
-        {props.hint && <span className="block text-muted">{props.hint}</span>}
-      </span>
-    </label>
+      </label>
+      {props.info && <InfoTip>{props.info}</InfoTip>}
+    </div>
   );
 }
 
@@ -327,7 +330,7 @@ function RoomSettings({ slug }: { slug: string }) {
   }
 
   return (
-    <Section title="Your link room" description="Your own room, shared through its link.">
+    <Section title="Your link room">
       <p className="text-sm">
         <Link to={`/r/${slug}`} className="font-semibold text-accent hover:underline">
           {window.location.origin}/r/{slug}
@@ -349,10 +352,10 @@ function RoomSettings({ slug }: { slug: string }) {
       </label>
 
       <div className="space-y-2 border-t border-line pt-4">
-        <h3 className="text-sm font-medium">Allowed people</h3>
-        <p className="text-sm text-muted">
-          They can always enter, even when the room is invite only. Co-streamers can also stream here.
-        </p>
+        <div className="flex items-center gap-1.5">
+          <h3 className="text-sm font-medium">Allowed people</h3>
+          <InfoTip>They can always enter, even when the room is invite only. Co-streamers can also stream here.</InfoTip>
+        </div>
         <form onSubmit={add} className="flex max-w-sm gap-2">
           <Input value={handle} onChange={(e) => setHandle(e.target.value)} placeholder="handle" aria-label="Handle to allow" />
           <Button type="submit" variant="secondary" disabled={!handle.trim() || setAllowed.isPending}>
@@ -397,10 +400,10 @@ function BannedPeople({ slug }: { slug: string }) {
   const unban = useUnban(slug);
   return (
     <div className="space-y-2 border-t border-line pt-4">
-      <h3 className="text-sm font-medium">Banned people</h3>
-      <p className="text-sm text-muted">
-        They cannot enter, not even with an invite link. Ban someone from the list of people in your room.
-      </p>
+      <div className="flex items-center gap-1.5">
+        <h3 className="text-sm font-medium">Banned people</h3>
+        <InfoTip>They cannot enter, not even with an invite link. Ban someone from the list of people in your room.</InfoTip>
+      </div>
       {unban.error && <p className="text-sm text-danger">{unban.error.message}</p>}
       {bans.data?.length === 0 && <p className="text-sm text-muted">Nobody is banned.</p>}
       <ul className="divide-y divide-line">
@@ -425,7 +428,7 @@ function DiscordServers() {
   return (
     <Section
       title="Discord servers"
-      description="Friend suggestions come from CupStream users on these servers. Large servers are off by default."
+      info="Friend suggestions come from CupStream users on these servers. Large servers are off by default."
     >
       {guilds.data?.length === 0 && <p className="text-sm text-muted">No servers yet.</p>}
       <ul className="divide-y divide-line">
@@ -460,7 +463,7 @@ function Sessions() {
   const sessions = useSessions();
   const revoke = useRevokeSession();
   return (
-    <Section title="Sessions" description="Browsers and apps signed in to your account.">
+    <Section title="Sessions">
       <ul className="divide-y divide-line">
         {sessions.data?.map((s) => (
           <li key={s.id} className="flex items-center justify-between gap-3 py-2 text-sm">
