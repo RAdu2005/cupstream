@@ -168,11 +168,15 @@ fn rate_filter(fps: u32) -> String {
 /// request is answered with the next frame. A live aggregator outputs at
 /// its frame rate whether or not a new frame came, keeping the last one,
 /// and d3d11compositor does so on the GPU. It starts with the first frame
-/// (`ignore-inactive-pads`), and its output keeps the capture's size (see
+/// (`ignore-inactive-pads`) and times its output from it
+/// (`start-time-selection=first`): from running time 0, the default, it
+/// would first send every frame "missed" before the capture's first one,
+/// hundreds at once with stale timestamps, which ended whipclientsink's
+/// session before it was offered whenever the first frame came late (a
+/// screen in HDR). Its output keeps the capture's size (see
 /// `follow_input_size`).
 #[cfg(windows)]
-const REPEAT_FRAMES: &str =
-    "d3d11compositor name=repeat ignore-inactive-pads=true ! capsfilter name=follow";
+const REPEAT_FRAMES: &str = "d3d11compositor name=repeat ignore-inactive-pads=true start-time-selection=first ! capsfilter name=follow";
 
 /// Keeps the size of REPEAT_FRAMES' output that of its input. Left to
 /// itself the compositor takes the size the stream asks for downstream
@@ -210,31 +214,39 @@ fn follow_input_size(bin: gst::Bin) -> gst::Bin {
 }
 
 /// A screen's capture bin (`target`: d3d11screencapturesrc's monitor-index
-/// or monitor-handle): DXGI Desktop Duplication when it starts here,
-/// otherwise Windows.Graphics.Capture with REPEAT_FRAMES.
+/// or monitor-handle): DXGI Desktop Duplication when it starts here and
+/// the screen is not in advanced colour (`hdr`), otherwise
+/// Windows.Graphics.Capture with REPEAT_FRAMES.
 ///
 /// WGC, as d3d11screencapturesrc uses it, does not hand over every frame
-/// even of a screen that changes at every refresh: about 50 fps on a
-/// 165 Hz screen whatever the stream's frame rate. Duplication gives a
-/// frame at the stream's rate, repeating the last one while nothing
+/// even of a screen that changes at every refresh: about 55 fps whatever
+/// the screen's refresh rate or the stream's frame rate. Duplication gives
+/// a frame at the stream's rate, repeating the last one while nothing
 /// changes. It does not start everywhere (a screen driven by another GPU,
 /// the secure desktop, too many duplications at once), hence the trial
-/// start. Windows can only be captured with WGC.
+/// start, and on a screen in HDR its colours are wrong (see
+/// `windows::advanced_color`), so such screens use WGC, which Windows
+/// tone-maps to SDR. Windows can only be captured with WGC.
 #[cfg(windows)]
-fn screen_bin(target: &str, fps: u32, tail: &str) -> anyhow::Result<gst::Bin> {
+fn screen_bin(target: &str, hdr: bool, fps: u32, tail: &str) -> anyhow::Result<gst::Bin> {
     let trial = format!("d3d11screencapturesrc capture-api=dxgi {target} ! fakesink");
-    let starts = gst::parse::launch(&trial).is_ok_and(|p| {
-        let ok = p.set_state(gst::State::Paused).is_ok();
-        let _ = p.set_state(gst::State::Null);
-        ok
-    });
-    if starts {
+    let starts = || {
+        gst::parse::launch(&trial).is_ok_and(|p| {
+            let ok = p.set_state(gst::State::Paused).is_ok();
+            let _ = p.set_state(gst::State::Null);
+            ok
+        })
+    };
+    if hdr {
+        tracing::info!("{target} is in HDR; capturing with WGC, which tone-maps it");
+    } else if starts() {
         return bin_from(&format!(
             "d3d11screencapturesrc capture-api=dxgi show-cursor=true {target} ! {} ! {tail}",
             rate_filter(fps)
         ));
+    } else {
+        tracing::warn!("DXGI Desktop Duplication does not start for {target}; capturing with WGC");
     }
-    tracing::warn!("DXGI Desktop Duplication does not start for {target}; capturing with WGC");
     Ok(follow_input_size(bin_from(&format!(
         "d3d11screencapturesrc capture-api=wgc show-cursor=true {target} ! {} ! {} ! {tail}",
         rate_filter(fps),
@@ -318,12 +330,14 @@ async fn open_source(source: &VideoSource, fps: u32, copy: bool) -> anyhow::Resu
         #[cfg(windows)]
         VideoSource::Monitor(i) => Ok(Capture::plain(screen_bin(
             &format!("monitor-index={i}"),
+            windows::any_advanced_color(),
             fps,
             tail,
         )?)),
         #[cfg(windows)]
         VideoSource::MonitorHandle(h) => Ok(Capture::plain(screen_bin(
             &format!("monitor-handle={h}"),
+            windows::advanced_color(*h as usize as _),
             fps,
             tail,
         )?)),

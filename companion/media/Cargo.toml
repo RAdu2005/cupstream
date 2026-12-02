@@ -29,6 +29,7 @@ pipewire = "0.10"
 png = "0.18"
 sysinfo = { version = "0.40", default-features = false, features = ["system"] }
 windows-sys = { version = "0.61", features = [
+    "Win32_Devices_Display",
     "Win32_Foundation",
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
