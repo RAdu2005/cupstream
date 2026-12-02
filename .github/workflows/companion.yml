@@ -21,21 +21,40 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
-      # GStreamer and PipeWire development files. Kept in the Actions cache:
-      # fetching them from Ubuntu's mirror takes 2 to over 10 minutes. The
-      # cache holds the versions of its first install, so bump `version` to
-      # take newer ones (or after changing the list). Install scripts run
-      # on restore too: some update system caches (librsvg's pixbuf loader).
-      - uses: awalsh128/cache-apt-pkgs-action@v1
+      # GStreamer and PipeWire development files. The packages apt downloads
+      # are kept in the Actions cache (saved from master, like Go's in
+      # ci.yml): fetching them from Ubuntu's mirror takes 2 to over 10
+      # minutes. apt still installs them on every run, so a package the
+      # mirror refuses fails the job instead of leaving it half installed.
+      # The key changes with this file and every month; apt downloads
+      # whatever the cache lacks.
+      - name: Package cache key
+        id: apt
+        run: echo "key=apt-${{ runner.os }}-${{ hashFiles('.github/workflows/companion.yml') }}-$(date +%Y-%m)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache/restore@v6
+        id: apt-cache
         with:
-          packages: >-
-            libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev libgstreamer-plugins-bad1.0-dev
-            gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-bad
-            gstreamer1.0-plugins-ugly gstreamer1.0-libav gstreamer1.0-nice gstreamer1.0-pipewire
-            libpipewire-0.3-dev libclang-dev pkg-config
+          path: ~/apt-archives
+          key: ${{ steps.apt.outputs.key }}
+          restore-keys: apt-${{ runner.os }}-
+      - name: GStreamer and PipeWire development files
+        run: |
+          mkdir -p ~/apt-archives/partial
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            -o Dir::Cache::Archives="$HOME/apt-archives" -o APT::Keep-Downloaded-Packages=true \
+            libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev libgstreamer-plugins-bad1.0-dev \
+            gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-bad \
+            gstreamer1.0-plugins-ugly gstreamer1.0-libav gstreamer1.0-nice gstreamer1.0-pipewire \
+            libpipewire-0.3-dev libclang-dev pkg-config \
             libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev
-          version: 1
-          execute_install_scripts: true
+          # apt's lock file is root's alone; the cache is saved as the runner.
+          sudo chown -R "$USER" ~/apt-archives
+      - uses: actions/cache/save@v6
+        if: github.ref == 'refs/heads/master' && steps.apt-cache.outputs.cache-hit != 'true'
+        with:
+          path: ~/apt-archives
+          key: ${{ steps.apt.outputs.key }}
       - uses: jdx/mise-action@v5
         with:
           working_directory: companion
