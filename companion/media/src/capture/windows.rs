@@ -1,6 +1,6 @@
 //! What can be shared on Windows, for the app's picker: monitors and
-//! top-level windows, with a thumbnail of each taken through the same
-//! capture (Windows.Graphics.Capture) the stream uses.
+//! top-level windows, with a thumbnail of each taken through
+//! Windows.Graphics.Capture.
 
 use anyhow::{Context, anyhow};
 use gst::prelude::*;
