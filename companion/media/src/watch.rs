@@ -48,6 +48,7 @@ pub fn watch(
     // PCMU to its audio transceiver.
     signaller.connect("webrtcbin-ready", false, |args| {
         let webrtcbin = args[2].get::<gst::Element>().expect("webrtcbin");
+        crate::webrtcbin_without_upnp(&webrtcbin);
         webrtcbin.connect("on-new-transceiver", false, |args| {
             let transceiver = args[1]
                 .get::<gst_webrtc::WebRTCRTPTransceiver>()

@@ -242,6 +242,7 @@ impl LowCtl {
         sink.set_property("stun-server", None::<String>);
         // Its session ending is an error of the branch, which retries it.
         let _ = watch_session(&sink);
+        crate::without_upnp(&sink);
 
         let mut elements: Vec<gst::Element> = vec![
             video.clone().upcast(),

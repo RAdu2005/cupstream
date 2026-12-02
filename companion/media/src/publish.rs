@@ -86,6 +86,7 @@ impl Publisher {
         sink.set_property_from_str("congestion-control", "disabled");
         sink.set_property("stun-server", None::<String>);
         let session = watch_session(&sink);
+        crate::without_upnp(&sink);
         pipeline.add(&sink)?;
 
         // Video: capture, a queue that drops frames rather than adding
