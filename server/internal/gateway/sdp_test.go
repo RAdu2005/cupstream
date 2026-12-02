@@ -60,3 +60,33 @@ func TestFilterPublishOfferHEVCOnly(t *testing.T) {
 		t.Fatalf("got %v, want ErrNoVideoCodec", err)
 	}
 }
+
+func TestAnswerVideoCodec(t *testing.T) {
+	for _, c := range []struct{ answer, want string }{
+		{"v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=rtpmap:111 opus/48000/2\r\nm=video 9 UDP/TLS/RTP/SAVPF 45 46\r\na=rtpmap:46 rtx/90000\r\na=rtpmap:45 AV1/90000\r\n", "av1"},
+		{"v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\na=rtpmap:96 H264/90000\r\n", "h264"},
+		{"v=0\nm=video 9 UDP/TLS/RTP/SAVPF 98\na=rtpmap:98 VP9/90000\n", "vp9"},
+		{"v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 35\r\na=rtpmap:35 MP4V-ES/90000\r\n", ""},
+		{"v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=rtpmap:111 opus/48000/2\r\n", ""},
+		{"v=0\r\no=answer\r\n", ""},
+	} {
+		if got := answerVideoCodec(c.answer); got != c.want {
+			t.Errorf("answerVideoCodec(%q) = %q, want %q", c.answer, got, c.want)
+		}
+	}
+}
+
+func TestOffersVideoCodec(t *testing.T) {
+	if !offersVideoCodec(offer, "h264") {
+		t.Error("an offer with H.264 cannot receive H.264")
+	}
+	if offersVideoCodec(offer, "av1") {
+		t.Error("an offer without AV1 can receive AV1")
+	}
+	if !offersVideoCodec(strings.ReplaceAll(offer, "H265", "AV1"), "av1") {
+		t.Error("an offer with AV1 cannot receive AV1")
+	}
+	if !offersVideoCodec("v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=rtpmap:111 opus/48000/2\r\n", "av1") {
+		t.Error("an offer without video is refused")
+	}
+}

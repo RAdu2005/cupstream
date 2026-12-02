@@ -47,6 +47,7 @@ func Stream(ctx context.Context, users *Users, ls gateway.LiveStream) (api.Strea
 		ThumbnailAt:      unixMilli(ls.ThumbnailAt),
 		LowQuality:       string(cmp.Or(ls.Low, gateway.LowNone)),
 		LowBitrate:       ls.LowBitrate,
+		VideoCodec:       ls.VideoCodec,
 	}, err
 }
 

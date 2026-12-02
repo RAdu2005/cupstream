@@ -1,6 +1,7 @@
 import { vi } from 'vitest';
 import { ApiError } from '@/api/client';
 import type { Stream } from '@/api/types.gen';
+import { decodes } from '@/test/decodes';
 import { RoomSessions, type Want } from './roomSessions';
 import type { Tracks, WhepSession } from './whep';
 
@@ -261,4 +262,95 @@ test('a paused stream does not keep a transcode running', async () => {
   // The pre-warmed source takes over, still paused; the transcode's session closes.
   expect(srv.calls).toEqual([{ closed: 'a low' }]);
   expect(s.getSnapshot().a!).toMatchObject({ quality: 'source', paused: { video: true, audio: true } });
+});
+
+const av1 = (id: string, lowQuality: Stream['lowQuality']): Stream => ({
+  ...stream(id, 'live', lowQuality),
+  videoCodec: 'av1',
+});
+
+test('a browser that cannot decode the source plays the low-quality version alone', async () => {
+  decodes('video/H264', 'video/VP8');
+  const srv = fakeServer();
+  const s = new RoomSessions(srv.open);
+  s.update([av1('a', 'sent')], { a: 'paused' }, { a: 'source' });
+  await settle();
+  // Pre-warmed on the low version; the source is never opened.
+  expect(srv.calls.map(path)).toEqual(['/api/streams/a/whep?quality=low&paused=true']);
+  expect(s.getSnapshot().a!).toMatchObject({ status: 'ready', quality: 'low', sourceUnplayable: true });
+
+  srv.calls.length = 0;
+  s.update([av1('a', 'sent')], { a: 'playing' }, { a: 'source' });
+  await settle();
+  expect(srv.calls).toEqual([{ action: 'a low resume', tracks: { video: true, audio: true } }]);
+});
+
+test('without a low-quality version, says why, and plays one once the stream has it', async () => {
+  decodes('video/H264', 'video/VP8');
+  const srv = fakeServer();
+  const s = new RoomSessions(srv.open);
+  s.update([av1('a', 'none')], { a: 'playing' });
+  await settle();
+  expect(srv.calls).toEqual([]);
+  expect(s.getSnapshot().a!).toMatchObject({ status: 'error', code: 'unsupported_codec', sourceUnplayable: true });
+  expect(s.getSnapshot().a!.error).toMatch(/AV1, which this browser cannot play\. Ask Alice/);
+
+  s.update([av1('a', 'transcoded')], { a: 'playing' });
+  await settle();
+  expect(srv.calls.map(path)).toEqual(['/api/streams/a/whep?quality=low&paused=']);
+  expect(s.getSnapshot().a!).toMatchObject({ status: 'ready', quality: 'low', error: undefined });
+});
+
+test('plays the low-quality version when the server says the browser cannot decode the source', async () => {
+  // The browser does not say: the server's refusal decides.
+  const srv = fakeServer();
+  const s = new RoomSessions(srv.open);
+  srv.failNextOpen(new ApiError(415, 'this stream is in AV1, which your browser cannot play', 'unsupported_codec'));
+  s.update([av1('a', 'transcoded')], { a: 'playing' });
+  await settle();
+  expect(srv.calls.map(path)).toEqual(['/api/streams/a/whep?quality=low&paused=']);
+  expect(s.getSnapshot().a!).toMatchObject({ status: 'ready', quality: 'low', sourceUnplayable: true });
+
+  // Paused, a transcode would run for nothing, and the source cannot take over.
+  srv.calls.length = 0;
+  s.update([av1('a', 'transcoded')], { a: 'paused' });
+  await settle();
+  expect(srv.calls).toEqual([{ closed: 'a low' }]);
+  expect(s.getSnapshot().a!).toMatchObject({ status: 'connecting', media: null, error: undefined });
+
+  // A new publisher in H.264: the source plays again.
+  srv.calls.length = 0;
+  s.update([{ ...av1('a', 'transcoded'), videoCodec: 'h264' }], { a: 'playing' });
+  await settle();
+  expect(srv.calls.map(path)).toEqual(['/api/streams/a/whep?quality=&paused=']);
+  expect(s.getSnapshot().a!).toMatchObject({ status: 'ready', quality: 'source', sourceUnplayable: false });
+});
+
+test('a refused low-quality version of a stream the browser cannot decode is not retried in a loop', async () => {
+  decodes('video/H264');
+  const srv = fakeServer();
+  const s = new RoomSessions(srv.open);
+  srv.failNextOpen(new ApiError(409, 'the server is making as many low-quality versions as it can', 'low_quality_unavailable'));
+  s.update([av1('a', 'transcoded')], { a: 'playing' });
+  await settle();
+  expect(srv.open).toHaveBeenCalledTimes(1);
+  expect(s.getSnapshot().a!).toMatchObject({ status: 'error', code: 'unsupported_codec' });
+  // The stream's low version changes: it is tried again.
+  s.update([av1('a', 'none')], { a: 'playing' });
+  s.update([av1('a', 'transcoded')], { a: 'playing' });
+  await settle();
+  expect(srv.calls.map(path)).toEqual(['/api/streams/a/whep?quality=low&paused=']);
+});
+
+test('switching to a source the server refuses for its codec keeps the low-quality version', async () => {
+  const srv = fakeServer();
+  const s = new RoomSessions(srv.open);
+  s.update([av1('a', 'sent')], { a: 'playing' }, { a: 'low' });
+  await settle();
+  srv.calls.length = 0;
+  srv.failNextOpen(new ApiError(415, 'this stream is in AV1, which your browser cannot play', 'unsupported_codec'));
+  s.update([av1('a', 'sent')], { a: 'playing' }, { a: 'source' });
+  await settle();
+  expect(srv.calls).toEqual([]);
+  expect(s.getSnapshot().a!).toMatchObject({ status: 'ready', quality: 'low', sourceUnplayable: true, error: undefined });
 });

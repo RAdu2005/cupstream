@@ -50,6 +50,14 @@ type Path struct {
 	// KeyFrameInterval is the longest recent interval between key frames,
 	// in seconds (CupStream builds only; nil when unknown).
 	KeyFrameInterval *float64 `json:"keyFrameInterval"`
+	// Tracks are the tracks of the path's publisher.
+	Tracks []Track `json:"tracks2"`
+}
+
+// Track is a track of a path; Codec is MediaMTX's label for its codec,
+// e.g. "H264", "AV1" or "Opus".
+type Track struct {
+	Codec string `json:"codec"`
 }
 
 // Paths lists the paths that currently exist (have a publisher or readers).

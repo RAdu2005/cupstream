@@ -27,6 +27,10 @@ type Stream struct {
 	// LowBitrate is what the server receives of a sent low-quality
 	// version, in bits per second, when known.
 	LowBitrate int64 `json:"lowBitrate,omitempty"`
+	// VideoCodec is the codec of the stream's video, when known. A viewer
+	// whose browser cannot decode it is refused with 415 unsupported_codec;
+	// the low-quality version is always H.264.
+	VideoCodec string `json:"videoCodec,omitempty" tstype:"'h264' | 'vp8' | 'vp9' | 'av1'"`
 }
 
 // PauseTracks is the optional body of POST /api/media/{stream}/whep/{secret}/pause

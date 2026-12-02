@@ -103,6 +103,8 @@ type liveStream struct {
 	thumb *Thumbnail
 	// The sender's bitrate target (app and web streams).
 	bitrate bitrateControl
+	// The video codec of the stream's publisher (codec.go), "" until known.
+	videoCodec string
 	// The sender's low-quality version: whether MediaMTX reports it online,
 	// and what it receives from it.
 	lowOnline bool
@@ -159,6 +161,8 @@ type LiveStream struct {
 	LowBitrate int64
 	// ThumbnailAt is when the latest thumbnail arrived; zero without one.
 	ThumbnailAt time.Time
+	// VideoCodec is the stream's video codec ("h264", "av1"...), "" until known.
+	VideoCodec string
 }
 
 type Gateway struct {
@@ -394,8 +398,12 @@ func (g *Gateway) Reconcile(ctx context.Context) error {
 		return err
 	}
 	online := map[string]bool{}
+	codecs := map[string]string{}
 	for _, p := range paths {
 		online[p.Name] = p.Online
+		if p.Online {
+			codecs[p.Name] = pathVideoCodec(p)
+		}
 	}
 
 	now := g.now()
@@ -404,6 +412,10 @@ func (g *Gateway) Reconcile(ctx context.Context) error {
 	g.mu.Lock()
 	for id, s := range g.streams {
 		g.setOnlineLocked(s, online[mtxPath(id, VariantMain)], now)
+		// Known from the publisher's answer, except after a restart.
+		if c := codecs[mtxPath(id, VariantMain)]; c != "" {
+			g.setVideoCodecLocked(s, c)
+		}
 		g.setLowOnlineLocked(s, online[mtxPath(id, VariantLow)])
 		g.setTranscodeOnlineLocked(s, online[mtxPath(id, VariantTranscode)])
 	}
@@ -816,6 +828,7 @@ func (g *Gateway) snapshotLocked(id string, s *liveStream, t tally) LiveStream {
 	ls := LiveStream{
 		Stream: s.rec, State: s.state, Viewers: t.viewers[id], Stats: s.stats.public(),
 		Low: g.lowQualityLocked(id, s, t.transcoding), LowBitrate: s.lowStats.pub.Bitrate,
+		VideoCodec: s.videoCodec,
 	}
 	if s.thumb != nil {
 		ls.ThumbnailAt = s.thumb.At
