@@ -1,6 +1,6 @@
 import { useEffect, useState, type ReactNode } from 'react';
 import { Button, Card, Input } from '@web/components/ui';
-import { commands, errorMessage, type Account, type Encoder, type Settings, type Status } from './api';
+import { commands, errorMessage, events, type Account, type EncoderList, type Settings, type Status } from './api';
 
 export const presets: [Settings['preset'], string][] = [
   ['720p30', '720p, 30 fps'],
@@ -15,7 +15,7 @@ export const select = 'h-9 w-full rounded-md border border-line bg-bg pr-8 pl-2 
 
 export function SettingsView({ status, onBack }: { status: Status; onBack: () => void }) {
   const [settings, setSettings] = useState<Settings | null>(null);
-  const [encoders, setEncoders] = useState<Encoder[]>([]);
+  const [encoders, setEncoders] = useState<EncoderList | null>(null);
   const [account, setAccount] = useState<Account | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -23,6 +23,8 @@ export function SettingsView({ status, onBack }: { status: Status; onBack: () =>
     void commands.getSettings().then(setSettings);
     void commands.encoders().then(setEncoders);
     commands.account().then(setAccount, (e: unknown) => setError(errorMessage(e)));
+    const unlisten = events.encoders(setEncoders);
+    return () => void unlisten.then((f) => f());
   }, []);
 
   if (!settings) return null;
@@ -40,7 +42,11 @@ export function SettingsView({ status, onBack }: { status: Status; onBack: () =>
     req.catch((e: unknown) => setError(errorMessage(e)));
   }
 
-  const forCodec = encoders.filter((e) => e.codec === settings.codec);
+  const forCodec = encoders?.encoders.filter((e) => e.codec === settings.codec) ?? [];
+  const unavailable = forCodec.filter((e) => e.error !== null);
+  // Known once a check, saved or new, has found no AV1 encoder that works.
+  const noAv1 = !!encoders?.checked && !encoders.encoders.some((e) => e.codec === 'av1' && e.error === null);
+  const checkingFirst = !!encoders?.checking && !encoders.checked;
   const live = status.phase === 'live';
 
   return (
@@ -81,19 +87,56 @@ export function SettingsView({ status, onBack }: { status: Status; onBack: () =>
             onChange={(e) => update({ codec: e.target.value as Settings['codec'], encoder: null })}
           >
             <option value="h264">H.264 (every viewer can play it)</option>
-            <option value="av1">AV1 (sharper, needs a recent GPU and browser)</option>
+            <option value="av1" disabled={noAv1}>
+              {noAv1
+                ? 'AV1 (this computer cannot encode it)'
+                : checkingFirst
+                  ? 'AV1 (checking this computer…)'
+                  : 'AV1 (sharper, needs a recent GPU)'}
+            </option>
           </select>
         </Field>
+        {settings.codec === 'av1' && (
+          <p className="text-xs text-muted">
+            {noAv1
+              ? 'This computer cannot encode AV1, so going live sends H.264.'
+              : 'Older iPhones, iPads and Macs cannot play AV1. Keep “Send a low-quality version” on so they can watch that instead.'}
+          </p>
+        )}
         <Field label="Encoder">
           <select className={select} value={settings.encoder ?? ''} onChange={(e) => update({ encoder: e.target.value || null })}>
             <option value="">Automatic</option>
             {forCodec.map((e) => (
-              <option key={e.factory} value={e.factory} disabled={e.error !== null}>
+              <option key={e.factory} value={e.factory} disabled={e.error !== null} title={e.error ?? undefined}>
                 {e.label} ({e.hardware ? 'GPU' : 'CPU'}){e.error ? ' – not available' : ''}
               </option>
             ))}
           </select>
         </Field>
+        <div className="flex items-start justify-between gap-2 text-xs text-muted">
+          {unavailable.length > 0 ? (
+            <details className="min-w-0">
+              <summary className="cursor-pointer">Why some are not available</summary>
+              <ul className="mt-1 space-y-1">
+                {unavailable.map((e) => (
+                  <li key={e.factory} className="break-words">
+                    <span className="font-medium text-fg">{e.label}</span> ({e.factory}): {e.error}
+                  </li>
+                ))}
+              </ul>
+            </details>
+          ) : (
+            <span />
+          )}
+          <button
+            type="button"
+            className="shrink-0 underline-offset-2 hover:text-fg hover:underline disabled:no-underline disabled:opacity-60"
+            disabled={!!encoders?.checking}
+            onClick={() => void commands.checkEncoders()}
+          >
+            {encoders?.checking ? 'Checking encoders…' : 'Check encoders again'}
+          </button>
+        </div>
         <label className="flex items-start gap-2 text-sm">
           <input
             type="checkbox"

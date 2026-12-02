@@ -50,6 +50,15 @@ export interface Encoder {
   error: string | null;
 }
 
+/** The installed encoders and whether each works on this computer. */
+export interface EncoderList {
+  encoders: Encoder[];
+  /** Whether there is a check, saved or new. */
+  checked: boolean;
+  /** Whether encoders are being probed now (seconds). */
+  checking: boolean;
+}
+
 /** A screen or window the picker offers. */
 export interface Shareable {
   id: string;
@@ -94,7 +103,9 @@ export const commands = {
   stop: () => invoke<void>('stop'),
   getSettings: () => invoke<Settings>('get_settings'),
   saveSettings: (settings: Settings) => invoke<void>('save_settings', { settings }),
-  encoders: () => invoke<Encoder[]>('encoders'),
+  encoders: () => invoke<EncoderList>('encoders'),
+  /** Probes the encoders again; the result comes as an `encoders` event. */
+  checkEncoders: () => invoke<void>('check_encoders'),
   account: () => invoke<Account>('account'),
   setStartMode: (mode: Account['startMode']) => invoke<void>('set_start_mode', { mode }),
   setVisibility: (visibility: Account['visibility']) => invoke<void>('set_visibility', { visibility }),
@@ -105,5 +116,6 @@ export const commands = {
 
 export const events = {
   status: (fn: (s: Status) => void) => listen<Status>('status', (e) => fn(e.payload)),
+  encoders: (fn: (l: EncoderList) => void) => listen<EncoderList>('encoders', (e) => fn(e.payload)),
   goLiveRequest: (fn: (room: string | null) => void) => listen<string | null>('go-live-request', (e) => fn(e.payload)),
 };
