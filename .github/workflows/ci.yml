@@ -7,17 +7,89 @@ on:
   pull_request:
 
 jobs:
+  # Which parts of the repository the change touches. The jobs below run only
+  # when theirs did: a skipped job counts as passed for the required checks,
+  # where a workflow left out by `paths:` would never report them and the pull
+  # request could not merge. Tags, and pushes whose previous commit is not
+  # known, check everything.
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      server: ${{ steps.diff.outputs.server }}
+      web: ${{ steps.diff.outputs.web }}
+      smoke: ${{ steps.diff.outputs.smoke }}
+      deploy: ${{ steps.diff.outputs.deploy }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - id: diff
+        env:
+          BEFORE: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            # The merge commit against its first parent, the base branch.
+            files=$(git diff --name-only HEAD^1 HEAD)
+          elif [ "$GITHUB_REF" = refs/heads/master ] && git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
+            files=$(git diff --name-only "$BEFORE" "$GITHUB_SHA")
+          else
+            printf '%s=true\n' server web smoke deploy | tee -a "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          printf '%s\n' "$files"
+          # Inputs every job shares: the tool versions, the make targets and
+          # this file.
+          shared='^(Makefile|mise\.toml|\.github/workflows/ci\.yml)$'
+          touches() { grep -qE "$1|$shared" <<<"$files" && echo true || echo false; }
+          {
+            # The server job also checks web/src/api/types.gen.ts against
+            # the Go types it is generated from.
+            echo "server=$(touches '^server/|^web/src/api/types\.gen\.ts$')"
+            echo "web=$(touches '^web/')"
+            echo "smoke=$(touches '^(server/|web/|deploy/mediamtx/|Dockerfile$|compose\.yaml$|\.dockerignore$)')"
+            # What goes into bin/cupstream: no new binary, no restart.
+            echo "deploy=$(touches '^(server/|web/)')"
+          } | tee -a "$GITHUB_OUTPUT"
+
   server:
+    needs: changes
+    if: needs.changes.outputs.server == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
       - uses: jdx/mise-action@v5
+      # Modules and compiled packages (test results too) carry over from the
+      # latest run on master. Only master saves: a pull request's cache could
+      # be read by no other pull request, and would only use up the quota.
+      - name: Go cache directories
+        id: go
+        run: |
+          echo "mod=$(mise x -- go env GOMODCACHE)" >> "$GITHUB_OUTPUT"
+          echo "build=$(mise x -- go env GOCACHE)" >> "$GITHUB_OUTPUT"
+          echo "key=go-${{ runner.os }}-${{ hashFiles('mise.toml', 'server/go.sum', 'server/tools/go.sum') }}" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache/restore@v6
+        with:
+          path: |
+            ${{ steps.go.outputs.mod }}
+            ${{ steps.go.outputs.build }}
+          key: ${{ steps.go.outputs.key }}-${{ github.sha }}
+          restore-keys: ${{ steps.go.outputs.key }}-
       - name: Vet and test
         run: make test-server
       - name: Generated code is up to date
         run: make check-generated
+      - uses: actions/cache/save@v6
+        if: github.ref == 'refs/heads/master'
+        with:
+          path: |
+            ${{ steps.go.outputs.mod }}
+            ${{ steps.go.outputs.build }}
+          key: ${{ steps.go.outputs.key }}-${{ github.sha }}
 
   web:
+    needs: changes
+    if: needs.changes.outputs.web == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -32,11 +104,27 @@ jobs:
   # Builds both images (MediaMTX from the pinned fork tag) and checks that the
   # stack starts and the development login works end to end.
   smoke:
+    needs: changes
+    if: needs.changes.outputs.smoke == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+      - uses: docker/setup-buildx-action@v4
+      # compose.yaml's images, with their layers cached in GitHub Actions (a
+      # scope per image, or each would overwrite the other's): MediaMTX is
+      # rebuilt only when its Dockerfile or the fork tag changes. As for Go,
+      # only master writes the cache.
       - name: Build images
-        run: docker compose build
+        uses: docker/bake-action@v7
+        with:
+          source: .
+          files: compose.yaml
+          load: true
+          set: |
+            cupstream.cache-from=type=gha,scope=cupstream
+            mediamtx.cache-from=type=gha,scope=mediamtx
+            ${{ github.ref == 'refs/heads/master' && 'cupstream.cache-to=type=gha,scope=cupstream,mode=max' || '' }}
+            ${{ github.ref == 'refs/heads/master' && 'mediamtx.cache-to=type=gha,scope=mediamtx,mode=max' || '' }}
       - name: Start the stack
         run: |
           cat > .env <<'EOF'
@@ -73,9 +161,16 @@ jobs:
   # nothing but deploy/cupstream/cupstream-deploy on the server. To roll back,
   # revert the change, or re-run this job in the run of an earlier commit.
   # These logs are public: never print the host or server logs here.
+  #
+  # A push that changes nothing in the binary (the desktop app, the docs) is
+  # not deployed: the restart would only drop everyone's connections. Some of
+  # server, web and smoke may have been skipped, hence !failure() in place of
+  # the default, which needs them all to have run.
   deploy:
-    needs: [server, web, smoke]
-    if: github.event_name == 'push' && github.ref == 'refs/heads/master'
+    needs: [changes, server, web, smoke]
+    if: >-
+      !failure() && !cancelled() && needs.changes.outputs.deploy == 'true'
+      && github.event_name == 'push' && github.ref == 'refs/heads/master'
     runs-on: ubuntu-latest
     environment:
       name: production
