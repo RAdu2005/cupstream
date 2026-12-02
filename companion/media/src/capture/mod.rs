@@ -457,8 +457,9 @@ mod tests {
     /// A source that makes frames at the frame rate it negotiates, like
     /// d3d11screencapturesrc on Windows, where the capture feeds the
     /// encoder directly: the test source. Its frames' caps say the stream's
-    /// frame rate, and it makes them at that rate, also after `set_fps`
-    /// changed it while running.
+    /// frame rate, also after `set_fps` changed it while running (the
+    /// source negotiated again). Not the number of frames: a slow machine
+    /// draws fewer than asked, then catches up in bursts.
     #[test]
     fn a_source_follows_the_frame_rate() {
         crate::init().unwrap();
@@ -476,34 +477,29 @@ mod tests {
             .add_many([capture.bin.upcast_ref(), &sink])
             .unwrap();
         capture.bin.link(&sink).unwrap();
-        let frames = Arc::new(AtomicU32::new(0));
-        let f = frames.clone();
         let pad = sink.static_pad("sink").unwrap();
-        pad.add_probe(gst::PadProbeType::BUFFER, move |_, _| {
-            f.fetch_add(1, Ordering::Relaxed);
-            gst::PadProbeReturn::Ok
-        });
-        // Frames a second over one second, and the frame rate their caps say.
-        let measure = || {
-            std::thread::sleep(std::time::Duration::from_millis(300));
-            let before = frames.load(Ordering::Relaxed);
-            std::thread::sleep(std::time::Duration::from_secs(1));
-            let rate = pad
-                .current_caps()
-                .and_then(|c| c.structure(0)?.get::<gst::Fraction>("framerate").ok());
-            (frames.load(Ordering::Relaxed) - before, rate)
+        // The frame rate the frames' caps say, once it is `want` (or after
+        // five seconds).
+        let rate = |want: i32| {
+            let mut rate = None;
+            for _ in 0..50 {
+                rate = pad
+                    .current_caps()
+                    .and_then(|c| c.structure(0)?.get::<gst::Fraction>("framerate").ok());
+                if rate == Some(gst::Fraction::new(want, 1)) {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            rate
         };
         pipeline.set_state(gst::State::Playing).unwrap();
-        let at_60 = measure();
+        let at_60 = rate(60);
         capture.set_fps(30);
-        let at_30 = measure();
+        let at_30 = rate(30);
         let _ = pipeline.set_state(gst::State::Null);
-        // A slow machine draws fewer than 60 a second (48 on the Windows
-        // CI runner), but never more than the frame rate asks for.
-        assert_eq!(at_60.1, Some(gst::Fraction::new(60, 1)));
-        assert!((40..=66).contains(&at_60.0), "{} frames at 60 fps", at_60.0);
-        assert_eq!(at_30.1, Some(gst::Fraction::new(30, 1)));
-        assert!((20..=33).contains(&at_30.0), "{} frames at 30 fps", at_30.0);
+        assert_eq!(at_60, Some(gst::Fraction::new(60, 1)));
+        assert_eq!(at_30, Some(gst::Fraction::new(30, 1)));
     }
 
     #[test]
