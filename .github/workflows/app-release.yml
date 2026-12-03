@@ -50,7 +50,8 @@ jobs:
           echo "version=$version" >>"$GITHUB_OUTPUT"
           echo "prerelease=$prerelease" >>"$GITHUB_OUTPUT"
 
-  # The same checks and builds as for a pull request, with the version.
+  # The same builds as for a pull request, with the version; the checks
+  # that the commit already passed on master (clippy, tests) are skipped.
   build:
     needs: version
     uses: ./.github/workflows/companion.yml

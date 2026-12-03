@@ -65,9 +65,13 @@ jobs:
       - uses: jdx/mise-action@v5
         with:
           working_directory: companion
+      # Saved from master only, like apt's: other branches and tags can
+      # restore master's caches but not each other's, and at about 4 GB a
+      # run, theirs pushed master's out of the 10 GB the repository gets.
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: companion
+          save-if: ${{ github.ref == 'refs/heads/master' }}
       # After the cache, which is keyed on the unchanged Cargo.lock.
       - name: Version
         if: inputs.version
@@ -79,9 +83,14 @@ jobs:
       - name: App UI
         working-directory: companion/app
         run: npm ci && npm run typecheck && npm run build
+      # A release (app-release.yml) builds a commit on master, which these
+      # already passed on its pull request and its push.
       - run: cargo fmt --check
+        if: ${{ !inputs.version }}
       - run: cargo clippy --all-targets -- -D warnings
+        if: ${{ !inputs.version }}
       - run: cargo test
+        if: ${{ !inputs.version }}
       - run: cargo build --bin cupstream-cli
       - name: Encoders on this runner
         timeout-minutes: 5
@@ -153,9 +162,11 @@ jobs:
       - uses: jdx/mise-action@v5
         with:
           working_directory: companion
+      # Saved from master only, as on Linux.
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: companion
+          save-if: ${{ github.ref == 'refs/heads/master' }}
       # After the cache, which is keyed on the unchanged Cargo.lock.
       - name: Version
         if: inputs.version
@@ -166,8 +177,11 @@ jobs:
       - name: App UI
         working-directory: companion/app
         run: npm ci && npm run build
+      # Not for a release, as on Linux.
       - run: cargo clippy --all-targets -- -D warnings
+        if: ${{ !inputs.version }}
       - run: cargo test
+        if: ${{ !inputs.version }}
       - run: cargo build --bin cupstream-cli
       - name: Encoders on this runner
         timeout-minutes: 5
