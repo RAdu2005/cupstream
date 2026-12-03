@@ -9,14 +9,16 @@ mod realtime;
 mod settings;
 mod update;
 
-use cupstream_client::{Account, ApiError, Client, Destination, SignIn, StartOptions, User};
+use cupstream_client::{
+    Account, ApiError, Client, Destination, SignIn, StartOptions, StreamRooms, User,
+};
 use cupstream_media::capture::{self, VideoSource};
 use cupstream_media::encoder::{self, Candidate, Codec};
 use cupstream_media::low::{LowSettings, LowState};
 use cupstream_media::{audio, publish};
 use encoders::Checked;
 use serde::Serialize;
-use settings::Settings;
+use settings::{RoomChoice, Settings};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -351,6 +353,29 @@ impl Core {
             let _ = item.set_enabled(status.user.is_some() && status.phase != "starting");
         }
         let _ = self.app.emit("status", status);
+    }
+
+    /// The slug of the room chosen in the window, looked up now so that the
+    /// voice channel's room is the current one. None, when the server cannot
+    /// say, leaves it to the start mode.
+    async fn chosen_room(&self) -> Option<String> {
+        let rooms = match self.client() {
+            Ok(client) => client.stream_rooms().await,
+            Err(e) => Err(e),
+        };
+        let rooms = match rooms {
+            Ok(rooms) => rooms,
+            Err(e) => {
+                tracing::warn!("listing the rooms to stream in: {e:#}");
+                return None;
+            }
+        };
+        let room = match self.settings().room {
+            RoomChoice::Mine => None,
+            RoomChoice::Voice => rooms.voice,
+            RoomChoice::Room { slug } => rooms.others.into_iter().find(|r| r.slug == slug),
+        };
+        Some(room.unwrap_or(rooms.own).slug)
     }
 
     fn client(&self) -> anyhow::Result<Client> {
@@ -1173,6 +1198,10 @@ async fn go_live(
         settings.source = Some(source);
         settings.save(&core.settings_path).map_err(CmdError::from)?;
     }
+    let room = match room {
+        Some(room) => Some(room),
+        None => core.chosen_room().await,
+    };
     Ok(core
         .go_live(StartOptions {
             room,
@@ -1331,6 +1360,19 @@ fn check_encoders(core: State<'_, Arc<Core>>) {
 #[tauri::command]
 async fn account(core: State<'_, Arc<Core>>) -> CmdResult<Account> {
     Ok(core.client()?.account().await?)
+}
+
+#[tauri::command]
+async fn stream_rooms(core: State<'_, Arc<Core>>) -> CmdResult<StreamRooms> {
+    Ok(core.client()?.stream_rooms().await?)
+}
+
+/// Remembers the room the window's Go live streams in.
+#[tauri::command]
+fn set_room(core: State<'_, Arc<Core>>, room: RoomChoice) -> CmdResult<()> {
+    let mut settings = core.settings.lock().unwrap();
+    settings.room = room;
+    Ok(settings.save(&core.settings_path)?)
 }
 
 #[tauri::command]
@@ -1556,6 +1598,8 @@ pub fn run() {
             encoders,
             check_encoders,
             account,
+            stream_rooms,
+            set_room,
             set_start_mode,
             set_visibility,
             copy_link,

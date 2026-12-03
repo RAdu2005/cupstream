@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Button, Card } from '@web/components/ui';
-import { commands, errorMessage, events, isCmdError, type Settings, type Status } from './api';
+import { commands, errorMessage, events, isCmdError, type RoomChoice, type Settings, type Status, type StreamRooms } from './api';
 import { Picker } from './Picker';
+import { chosenRoom, findRoom, roomLabel, RoomPicker } from './Rooms';
 import { presets, select, SettingsView } from './Settings';
 
 /** A question before going live, from the server's refusal. */
@@ -25,6 +26,33 @@ export function App() {
   const [picking, setPicking] = useState<{ room: string | null } | 'change' | null>(null);
   const pickerRef = useRef(false);
   pickerRef.current = status?.picker ?? false;
+  /** The rooms the user may stream in, and the one chosen. */
+  const [rooms, setRooms] = useState<StreamRooms | null>(null);
+  const [choice, setChoice] = useState<RoomChoice>({ kind: 'mine' });
+  const userId = status?.user?.id;
+  const idle = status?.phase === 'idle';
+
+  const loadRooms = useCallback(() => {
+    commands.streamRooms().then(setRooms, () => setRooms(null));
+  }, []);
+  useEffect(() => {
+    void commands.getSettings().then((s) => setChoice(s.room));
+  }, []);
+  // At sign-in (the live card names the room), then whenever the window
+  // comes back and after a stream, so that who is live and the voice
+  // channel stay current.
+  useEffect(() => {
+    if (!userId) return;
+    loadRooms();
+    if (!idle) return;
+    window.addEventListener('focus', loadRooms);
+    return () => window.removeEventListener('focus', loadRooms);
+  }, [userId, idle, loadRooms]);
+
+  function choose(next: RoomChoice) {
+    setChoice(next);
+    commands.setRoom(next).catch((e: unknown) => setError(errorMessage(e)));
+  }
 
   const goLive = useCallback(
     async (room: string | null, linkFallback = false, replace = false, source: string | null = null) => {
@@ -75,9 +103,11 @@ export function App() {
   if (!status) return null;
   if (view === 'settings' && status.user) return <SettingsView status={status} onBack={() => setView('main')} />;
   if (picking && status.user) {
+    // The website names its room; otherwise the chosen one.
+    const target = picking === 'change' || !rooms ? null : picking.room ? findRoom(rooms, picking.room) : chosenRoom(rooms, choice);
     return (
       <Picker
-        action={picking === 'change' ? 'Share' : 'Go live'}
+        action={picking === 'change' ? 'Share' : target && target.slug !== rooms?.own.slug ? `Go live in ${roomLabel(rooms!, target)}` : 'Go live'}
         onCancel={() => setPicking(null)}
         onPick={(source) => {
           setPicking(null);
@@ -103,6 +133,9 @@ export function App() {
       {status.user ? (
         <Main
           status={status}
+          rooms={rooms}
+          choice={choice}
+          onChoose={choose}
           prompt={prompt}
           error={error ?? status.error}
           onGoLive={goLive}
@@ -178,6 +211,9 @@ function SignIn({ status }: { status: Status }) {
 
 function Main({
   status,
+  rooms,
+  choice,
+  onChoose,
   prompt,
   error,
   onGoLive,
@@ -186,6 +222,9 @@ function Main({
   onChangeSource,
 }: {
   status: Status;
+  rooms: StreamRooms | null;
+  choice: RoomChoice;
+  onChoose: (choice: RoomChoice) => void;
   prompt: Prompt | null;
   error: string | null;
   onGoLive: (room: string | null, linkFallback?: boolean, replace?: boolean, source?: string | null) => Promise<void>;
@@ -199,6 +238,9 @@ function Main({
   const [copied, setCopied] = useState(false);
   const [changing, setChanging] = useState(false);
   const [settings, setSettings] = useState<Settings | null>(null);
+  const chosen = rooms && chosenRoom(rooms, choice);
+  const liveSlug = status.roomUrl?.split('/').pop();
+  const liveRoom = rooms && liveSlug ? findRoom(rooms, liveSlug) : undefined;
   useEffect(() => {
     if (live) void commands.getSettings().then(setSettings);
   }, [live]);
@@ -233,9 +275,16 @@ function Main({
           Stop live
         </Button>
       ) : (
-        <Button className="h-14 w-full text-base" disabled={starting} onClick={() => onRequestGoLive(null)}>
-          {starting ? 'Starting…' : 'Go live'}
-        </Button>
+        <>
+          {rooms && <RoomPicker rooms={rooms} choice={choice} disabled={starting} onChoose={onChoose} />}
+          <Button className="h-14 w-full text-base" disabled={starting} onClick={() => onRequestGoLive(null)}>
+            {starting
+              ? 'Starting…'
+              : rooms && chosen && chosen.slug !== rooms.own.slug
+                ? `Go live in ${roomLabel(rooms, chosen)}`
+                : 'Go live'}
+          </Button>
+        </>
       )}
 
       {error && <p className="rounded-md bg-danger/10 p-3 text-sm text-danger">{error}</p>}
@@ -249,8 +298,13 @@ function Main({
         <Card className="space-y-3 p-4">
           <div className="flex items-center gap-2">
             <span className="rounded bg-live px-1.5 py-0.5 text-xs font-bold">LIVE</span>
-            <span className="truncate text-sm text-muted">{status.roomUrl}</span>
+            {rooms && liveRoom ? (
+              <span className="truncate text-sm">in {roomLabel(rooms, liveRoom)}</span>
+            ) : (
+              <span className="truncate text-sm text-muted">{status.roomUrl}</span>
+            )}
           </div>
+          {liveRoom && <p className="truncate text-sm text-muted">{status.roomUrl}</p>}
           <div className="flex gap-2">
             {status.chooseSource && (
               <Button

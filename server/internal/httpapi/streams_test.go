@@ -158,19 +158,14 @@ func TestOneLiveStreamPerUser(t *testing.T) {
 		t.Fatalf("OBS reconnect = %d %v", r.status, r.header.Get("Location"))
 	}
 
-	// Going live from the browser asks first; Discord (auto) also needs the
-	// link-room fallback accepted.
+	// Going live from the browser asks first.
 	var errResp api.ErrorResponse
 	alice.json("POST", "/api/streams", api.StartStreamRequest{Source: "web"}, &errResp, http.StatusConflict)
-	if errResp.Code != "discord_unavailable" {
-		t.Fatalf("code = %q", errResp.Code)
-	}
-	alice.json("POST", "/api/streams", api.StartStreamRequest{Source: "web", LinkFallback: true}, &errResp, http.StatusConflict)
 	if errResp.Code != "already_live" {
 		t.Fatalf("code = %q", errResp.Code)
 	}
 	var started api.StartStreamResponse
-	alice.json("POST", "/api/streams", api.StartStreamRequest{Source: "web", LinkFallback: true, Replace: true}, &started, http.StatusCreated)
+	alice.json("POST", "/api/streams", api.StartStreamRequest{Source: "web", Replace: true}, &started, http.StatusCreated)
 	if started.RoomSlug != acc.RoomSlug || started.Token == "" || !strings.HasSuffix(started.WhipURL, "/api/streams/"+started.Stream.ID+"/whip") {
 		t.Fatalf("started = %+v", started)
 	}

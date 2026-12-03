@@ -40,6 +40,10 @@ func (f *fixture) discordUser(t *testing.T, name string) store.User {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// New accounts stream to their link room; these follow Discord.
+	if err := f.db.UpdateUserSettings(context.Background(), store.UpdateUserSettingsParams{StartMode: "discord_auto", ObsFallback: "link", UserID: u.ID}); err != nil {
+		t.Fatal(err)
+	}
 	return u
 }
 

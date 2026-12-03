@@ -42,6 +42,31 @@ export interface Settings {
   hotkey: string;
   lowQuality: boolean;
   source: string | null;
+  /** Where Go live, the tray and the hotkey stream. */
+  room: RoomChoice;
+}
+
+/** A room chosen in the window; one no longer possible falls back to the user's own. */
+export type RoomChoice = { kind: 'mine' } | { kind: 'voice' } | { kind: 'room'; slug: string };
+
+/** A room the user may stream in. */
+export interface StreamRoom {
+  slug: string;
+  kind: 'link' | 'discord';
+  /** The owner's display name, or the voice channel's name ("#general"). */
+  name: string;
+  guild: string | null;
+  /** Who is live there now. */
+  live: string[];
+  url: string;
+}
+
+export interface StreamRooms {
+  own: StreamRoom;
+  /** The room of the Discord voice channel the user is in. */
+  voice: StreamRoom | null;
+  /** Rooms of others that let the user co-stream, live ones first. */
+  others: StreamRoom[];
 }
 
 export interface Encoder {
@@ -111,6 +136,8 @@ export const commands = {
   /** Probes the encoders again; the result comes as an `encoders` event. */
   checkEncoders: () => invoke<void>('check_encoders'),
   account: () => invoke<Account>('account'),
+  streamRooms: () => invoke<StreamRooms>('stream_rooms'),
+  setRoom: (room: RoomChoice) => invoke<void>('set_room', { room }),
   setStartMode: (mode: Account['startMode']) => invoke<void>('set_start_mode', { mode }),
   setVisibility: (visibility: Account['visibility']) => invoke<void>('set_visibility', { visibility }),
   copyLink: () => invoke<void>('copy_link'),

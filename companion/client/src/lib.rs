@@ -48,6 +48,35 @@ pub struct Account {
     pub visibility: String,
 }
 
+/// A room the user may stream in, as the app's room picker shows it.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StreamRoom {
+    pub slug: String,
+    /// "link" or "discord".
+    pub kind: String,
+    /// The owner's display name (link rooms) or the voice channel's name
+    /// (Discord rooms).
+    pub name: String,
+    /// The Discord server's name, for Discord rooms.
+    pub guild: Option<String>,
+    /// The display names of who is live there now.
+    pub live: Vec<String>,
+    /// The link viewers open.
+    pub url: String,
+}
+
+/// The rooms the user may stream in: their link room, the room of the
+/// Discord voice channel they are in, and the rooms of others that let them
+/// co-stream, live ones first.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StreamRooms {
+    pub own: StreamRoom,
+    pub voice: Option<StreamRoom>,
+    pub others: Vec<StreamRoom>,
+}
+
 /// Where and how to publish: a WHIP endpoint and its Bearer token.
 #[derive(Clone, Debug)]
 pub struct Destination {
@@ -302,6 +331,70 @@ impl Client {
         )
         .await
         .map(|_| ())
+    }
+
+    /// The rooms the user may stream in, from the home page's list.
+    pub async fn stream_rooms(&self) -> anyhow::Result<StreamRooms> {
+        #[derive(Deserialize)]
+        struct Home {
+            voice: Option<HomeRoom>,
+            rooms: Vec<HomeRoom>,
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct HomeRoom {
+            slug: String,
+            kind: String,
+            owner: Option<User>,
+            #[serde(default)]
+            access: String,
+            can_stream: bool,
+            streams: Vec<HomeStream>,
+            discord: Option<Channel>,
+        }
+        #[derive(Deserialize)]
+        struct HomeStream {
+            user: User,
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Channel {
+            guild_name: Option<String>,
+            channel_name: Option<String>,
+        }
+        let room = |r: HomeRoom| -> StreamRoom {
+            let (name, guild) = match (r.owner, r.discord) {
+                (Some(owner), _) => (owner.display_name, None),
+                (None, Some(d)) => (
+                    format!("#{}", d.channel_name.unwrap_or_default()),
+                    d.guild_name,
+                ),
+                (None, None) => (r.slug.clone(), None),
+            };
+            StreamRoom {
+                url: self.room_url(&r.slug).into(),
+                slug: r.slug,
+                kind: r.kind,
+                name,
+                guild,
+                live: r.streams.into_iter().map(|s| s.user.display_name).collect(),
+            }
+        };
+        let home: Home = self.send(self.http.get(self.url("/api/home"))).await?;
+        let mut own = None;
+        let mut others = Vec::new();
+        for r in home.rooms {
+            if r.access == "own" {
+                own = Some(room(r));
+            } else if r.can_stream {
+                others.push(room(r));
+            }
+        }
+        Ok(StreamRooms {
+            own: own.context("the server did not list your room")?,
+            voice: home.voice.filter(|r| r.can_stream).map(room),
+            others,
+        })
     }
 
     /// The IDs of a room's live streams, oldest first.
