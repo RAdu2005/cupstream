@@ -1,7 +1,6 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "CupStream",
-  "version": "0.1.0",
   "identifier": "love.larp.cupstream",
   "build": {
     "frontendDist": "../dist",
@@ -32,7 +31,9 @@
       "nsis"
     ],
     "category": "Video",
+    "publisher": "CupStream",
     "shortDescription": "Go live to your friends on CupStream",
+    "longDescription": "Go live to your friends on CupStream: screens and windows with hardware encoding, and your computer's sound without your Discord call.",
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
@@ -52,7 +53,11 @@
           "gstreamer1.0-pipewire",
           "gstreamer1.0-libav"
         ],
-        "desktopTemplate": "cupstream.desktop"
+        "desktopTemplate": "cupstream.desktop",
+        "files": {
+          "/etc/apt/sources.list.d/cupstream.sources": "../../packaging/apt/cupstream.sources",
+          "/usr/share/keyrings/cupstream.asc": "../../packaging/cupstream.asc"
+        }
       },
       "rpm": {
         "depends": [
@@ -63,7 +68,11 @@
           "pipewire-gstreamer",
           "libnice-gstreamer1"
         ],
-        "desktopTemplate": "cupstream.desktop"
+        "desktopTemplate": "cupstream.desktop",
+        "files": {
+          "/etc/yum.repos.d/cupstream.repo": "../../packaging/rpm/cupstream.repo",
+          "/etc/pki/rpm-gpg/RPM-GPG-KEY-cupstream": "../../packaging/cupstream.asc"
+        }
       }
     },
     "windows": {
@@ -78,6 +87,15 @@
         "schemes": [
           "cupstream"
         ]
+      }
+    },
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDRGODVEMEFBOEI4N0MzM0MKUldROHc0ZUxxdENGVHlINnFUT1N5bThMTzd0a1BBbUc0VkdnTUg0UFFEK0ZCK3UzVnhpNUVPT0cK",
+      "endpoints": [
+        "https://github.com/RAdu2005/cupstream/releases/latest/download/latest.json"
+      ],
+      "windows": {
+        "installMode": "passive"
       }
     }
   }

@@ -96,7 +96,7 @@ pub struct Client {
 }
 
 /// The HTTP client every request uses: rustls with the system's roots.
-pub(crate) fn http_client() -> anyhow::Result<reqwest::Client> {
+pub fn http_client() -> anyhow::Result<reqwest::Client> {
     let _ = rustls::crypto::ring::default_provider().install_default();
     Ok(reqwest::Client::builder()
         .user_agent(concat!("CupStream/", env!("CARGO_PKG_VERSION")))

@@ -2,12 +2,19 @@ name: Companion
 
 # The desktop app's Rust workspace (companion/). Kept apart from ci.yml so
 # its builds never slow down or block the server, web and smoke checks.
+# app-release.yml runs it for a release, with the release's version.
 on:
   push:
     branches: [master]
     paths: ['companion/**', '.github/workflows/companion.yml']
   pull_request:
     paths: ['companion/**', '.github/workflows/companion.yml']
+  workflow_call:
+    inputs:
+      version:
+        description: The app's version, which the packages and the updater use.
+        type: string
+        required: true
 
 defaults:
   run:
@@ -61,6 +68,13 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: companion
+      # After the cache, which is keyed on the unchanged Cargo.lock.
+      - name: Version
+        if: inputs.version
+        shell: bash
+        env:
+          VERSION: ${{ inputs.version }}
+        run: sed -i "s/^version = \".*\"/version = \"$VERSION\"/" Cargo.toml
       # The app embeds its window's UI, so it is built first.
       - name: App UI
         working-directory: companion/app
@@ -142,6 +156,13 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: companion
+      # After the cache, which is keyed on the unchanged Cargo.lock.
+      - name: Version
+        if: inputs.version
+        shell: bash
+        env:
+          VERSION: ${{ inputs.version }}
+        run: sed -i "s/^version = \".*\"/version = \"$VERSION\"/" Cargo.toml
       - name: App UI
         working-directory: companion/app
         run: npm ci && npm run build

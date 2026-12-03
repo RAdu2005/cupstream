@@ -34,6 +34,29 @@ The app checks every installed encoder by encoding a few test frames with it int
 
 The NSIS installer (per user, no administrator rights) includes a trimmed GStreamer runtime: only the plugins the app uses (capture, the encoders, WebRTC, Opus, WASAPI), listed in `companion/scripts/gstreamer-plugins.txt`, and the DLLs they need. The app uses only that runtime, so it works without GStreamer installed and is not disturbed by one that is. CI builds the bundle with `companion/scripts/gstreamer-bundle.ps1`, installs the result and runs `cupstream-cli check` against it; [companion/README.md](../companion/README.md) has the details. One plugin, `d3d11` (the screen and window capture), is built from GStreamer's source with a patch (`companion/scripts/gstreamer-patches/`): Windows.Graphics.Capture then delivers frames every 8 ms rather than at its default of at most one per 16.7 ms rounded up to whole refreshes, which held a 165 Hz screen at about 55 frames a second and a 144 Hz one at 48 (Windows 11 24H2 and later; earlier versions keep the default).
 
+## Releases and updates
+
+A tag `app-v<major>.<minor>.<patch>` on `master` releases the app (`.github/workflows/app-release.yml`):
+
+```sh
+git tag app-v0.2.0 origin/master && git push origin app-v0.2.0
+```
+
+The tag sets the version; the one in `companion/Cargo.toml` is for development builds. The workflow runs the same checks and builds as a pull request, then publishes:
+
+- **A GitHub release**, marked as the latest, with files under fixed names: `CupStream-setup.exe`, `cupstream_amd64.deb`, `cupstream.x86_64.rpm`, and `latest.json`, the Windows updater's manifest. The website's go-live dialog links `releases/latest/download/<name>`, choosing by the browser's system. Server releases (`v*` tags) are never marked as the latest.
+- **The Linux repositories** on GitHub Pages (https://radu2005.github.io/cupstream/): a flat apt repository, a dnf repository and a pacman repository (`companion/scripts/package-repos.sh` and `package-arch.sh`, the Arch package from `companion/packaging/arch/PKGBUILD`). They are built anew from each release and hold only that one, so nothing has to be kept between releases.
+
+A pre-release (`app-v0.3.0-beta.1`) gets only the GitHub release, not marked as the latest: installed apps do not update to it, and it can be installed by hand to try it.
+
+**Windows** updates through Tauri's updater: the app reads `latest.json` from the latest release at startup and every six hours, and when it names a newer version the window offers *Update and restart* (not while live). The updater downloads the installer, checks its signature against the public key in `tauri.conf.json`, and runs it, which replaces the app and starts it again. The installer itself is not code-signed, so SmartScreen warns on the first install from the browser; updates do not carry the browser's mark and are not stopped.
+
+**Linux** updates through the package manager. The `.deb` and the `.rpm` install CupStream's repository with the app (`/etc/apt/sources.list.d/cupstream.sources`, `/etc/yum.repos.d/cupstream.repo`, and the key that signs it), so the system's updates update it; removing the app removes them. Arch-based systems add the pacman repository by hand: the website shows the commands. The app reads `latest.json` too, and only says that a newer version exists.
+
+Signing: the updater's key (`TAURI_SIGNING_PRIVATE_KEY`, `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`) and the packages' GPG key (`PACKAGES_GPG_KEY`; its public half is `companion/packaging/cupstream.asc`) are secrets of the `release` environment, which only `app-v*` tags may use. Losing the updater's key means apps on Windows cannot update until they are installed again by hand; changing the GPG key means every Linux system must trust the new one.
+
+To withdraw a bad release, mark the previous one as the latest on GitHub (installed apps never go back a version, but no more update to the bad one), then release a fixed version.
+
 ## Low-quality version
 
 When `POST /api/streams` answers `lowQuality.publish: true` and the streamer has *Send a low-quality version* on (the default, in the app's settings), the app also publishes a second, smaller version of the stream for viewers on slow connections ([low-quality versions](low-quality.md)): 720p at 30 fps and 1.2 Mbit/s, or 480p at 0.8 Mbit/s when the stream itself is 720p or smaller, H.264 Constrained Baseline without B-frames, with the same Opus audio. It is a second encode of the same capture, published with WHIP at the stream's `whipUrl` plus `?quality=low` once the stream's own session is connected.

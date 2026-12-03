@@ -1,0 +1,26 @@
+# CupStream for Arch Linux: the files of the Debian package, with Arch's
+# names for its dependencies. The release workflow builds it for CupStream's
+# pacman repository (docs/desktop-app.md), setting pkgver; by hand, put the
+# release's cupstream_amd64.deb next to this file and run makepkg.
+pkgname=cupstream
+pkgver=0.0.0
+pkgrel=1
+pkgdesc='Go live to your friends on CupStream'
+arch=('x86_64')
+url='https://cupstream.larp.love'
+license=('LicenseRef-proprietary')
+depends=(
+  'gtk3' 'webkit2gtk-4.1' 'libayatana-appindicator' 'pipewire'
+  'gstreamer' 'gst-plugins-base' 'gst-plugins-base-libs'
+  'gst-plugins-good' 'gst-plugins-bad' 'gst-plugins-bad-libs' 'gst-plugins-ugly'
+  'gst-libav' 'gst-plugin-pipewire' 'gst-plugin-va' 'libnice'
+)
+options=('!strip' '!debug')
+source=('cupstream_amd64.deb')
+sha256sums=('SKIP')
+
+package() {
+  bsdtar -xf data.tar.* -C "$pkgdir"
+  # apt's repository and key: pacman has its own.
+  rm -rf "$pkgdir/etc" "$pkgdir/usr/share/keyrings"
+}

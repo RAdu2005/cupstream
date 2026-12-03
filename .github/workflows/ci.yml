@@ -219,3 +219,6 @@ jobs:
         with:
           files: bin/cupstream-linux-amd64
           generate_release_notes: true
+          # "Latest" is the desktop app's newest release, whose latest.json
+          # the app's updater reads (app-release.yml).
+          make_latest: false

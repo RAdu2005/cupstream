@@ -1,0 +1,9 @@
+# CupStream's repository: installed with the app, so that the system's
+# updates update it. Removing the app removes this file.
+[cupstream]
+name=CupStream
+baseurl=https://radu2005.github.io/cupstream/rpm/
+enabled=1
+gpgcheck=1
+repo_gpgcheck=1
+gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-cupstream

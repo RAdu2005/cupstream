@@ -13,7 +13,10 @@ function json(status: number, body: unknown) {
 
 const alice = { id: 'u1', handle: 'alice', displayName: 'Alice' };
 
-function setup({ getDisplayMedia }: { getDisplayMedia?: () => Promise<MediaStream> } = {}) {
+function setup({
+  getDisplayMedia,
+  userAgent = 'Mozilla/5.0 (X11; Linux x86_64)',
+}: { getDisplayMedia?: () => Promise<MediaStream>; userAgent?: string } = {}) {
   const posts: unknown[] = [];
   vi.stubGlobal(
     'fetch',
@@ -41,7 +44,7 @@ function setup({ getDisplayMedia }: { getDisplayMedia?: () => Promise<MediaStrea
   vi.stubGlobal('WebSocket', FakeWebSocket);
   vi.stubGlobal('navigator', {
     ...navigator,
-    userAgent: 'Mozilla/5.0 (X11; Linux x86_64)',
+    userAgent,
     mediaDevices: getDisplayMedia ? { getDisplayMedia, enumerateDevices: async () => [] } : undefined,
   });
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
@@ -65,7 +68,13 @@ test('the dialog offers the app first, then the browser, then OBS collapsed', as
   const dialog = await openDialog();
   const headings = within(dialog).getAllByRole('heading', { level: 3 }).map((h) => h.textContent);
   expect(headings).toEqual(['CupStream appRecommended', 'Stream from this browser']);
-  expect(within(dialog).getByRole('button', { name: /Download for Linux/ })).toBeDisabled();
+  expect(within(dialog).getByRole('link', { name: /\.deb/ })).toHaveAttribute(
+    'href',
+    'https://github.com/RAdu2005/cupstream/releases/latest/download/cupstream_amd64.deb',
+  );
+  expect(within(dialog).getByRole('link', { name: /\.rpm/ })).toBeInTheDocument();
+  expect(within(dialog).getByText(/sudo pacman -Syu cupstream/)).toBeInTheDocument();
+  expect(within(dialog).queryByRole('link', { name: /Windows/ })).not.toBeInTheDocument();
 
   const obs = within(dialog).getByText('OBS (advanced)').closest('details')!;
   expect(obs.open).toBe(false);
@@ -74,6 +83,18 @@ test('the dialog offers the app first, then the browser, then OBS collapsed', as
 
   fireEvent.keyDown(window, { key: 'Escape' });
   expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+});
+
+test('on Windows the app is the installer, and the other systems are a click away', async () => {
+  setup({ userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)' });
+  const dialog = await openDialog();
+  expect(within(dialog).getByRole('link', { name: /Download for Windows/ })).toHaveAttribute(
+    'href',
+    'https://github.com/RAdu2005/cupstream/releases/latest/download/CupStream-setup.exe',
+  );
+  expect(within(dialog).queryByRole('link', { name: /\.deb/ })).not.toBeInTheDocument();
+  fireEvent.click(within(dialog).getByRole('button', { name: 'Not on Windows?' }));
+  expect(within(dialog).getByRole('link', { name: /\.deb/ })).toBeInTheDocument();
 });
 
 test('a browser that cannot capture the screen is told so', async () => {
