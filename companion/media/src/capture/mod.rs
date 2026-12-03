@@ -1,8 +1,8 @@
 //! Screen capture sources. On Wayland the system's screen-sharing dialog
 //! (xdg-desktop-portal) picks the screen or window and PipeWire delivers
 //! it; a restore token avoids asking again. X11 uses ximagesrc. Windows
-//! uses d3d11screencapturesrc: DXGI Desktop Duplication for screens and
-//! Windows.Graphics.Capture for windows (see `screen_capture`).
+//! uses d3d11screencapturesrc with Windows.Graphics.Capture, for screens
+//! and windows (see `wgc_bin`).
 
 use anyhow::Context;
 use gst::prelude::*;
@@ -168,11 +168,15 @@ fn rate_filter(fps: u32) -> String {
 /// request is answered with the next frame. A live aggregator outputs at
 /// its frame rate whether or not a new frame came, keeping the last one,
 /// and d3d11compositor does so on the GPU. It starts with the first frame
-/// (`ignore-inactive-pads`), and its output keeps the capture's size (see
+/// (`ignore-inactive-pads`) and times its output from it
+/// (`start-time-selection=first`): from running time 0, the default, it
+/// would first send every frame "missed" before the capture's first one,
+/// hundreds at once with stale timestamps, which ended whipclientsink's
+/// session before it was offered whenever the first frame came late (a
+/// screen in HDR). Its output keeps the capture's size (see
 /// `follow_input_size`).
 #[cfg(windows)]
-const REPEAT_FRAMES: &str =
-    "d3d11compositor name=repeat ignore-inactive-pads=true ! capsfilter name=follow";
+const REPEAT_FRAMES: &str = "d3d11compositor name=repeat ignore-inactive-pads=true start-time-selection=first ! capsfilter name=follow";
 
 /// Keeps the size of REPEAT_FRAMES' output that of its input. Left to
 /// itself the compositor takes the size the stream asks for downstream
@@ -209,32 +213,21 @@ fn follow_input_size(bin: gst::Bin) -> gst::Bin {
     bin
 }
 
-/// A screen's capture bin (`target`: d3d11screencapturesrc's monitor-index
-/// or monitor-handle): DXGI Desktop Duplication when it starts here,
-/// otherwise Windows.Graphics.Capture with REPEAT_FRAMES.
+/// A screen's or window's capture bin (`target`: d3d11screencapturesrc's
+/// monitor-index, monitor-handle or window-handle): Windows.Graphics.Capture
+/// with REPEAT_FRAMES.
 ///
-/// WGC, as d3d11screencapturesrc uses it, does not hand over every frame
-/// even of a screen that changes at every refresh: about 50 fps on a
-/// 165 Hz screen whatever the stream's frame rate. Duplication gives a
-/// frame at the stream's rate, repeating the last one while nothing
-/// changes. It does not start everywhere (a screen driven by another GPU,
-/// the secure desktop, too many duplications at once), hence the trial
-/// start. Windows can only be captured with WGC.
+/// WGC is the only API that captures windows, and for screens it is the one
+/// that gets the colours right: on a screen in HDR, Desktop Duplication as
+/// d3d11screencapturesrc uses it (`DuplicateOutput` into 8-bit BGRA) gets a
+/// copy that Windows clips rather than tone-maps, so greys and skin tones
+/// came out far too bright and light greys white, while WGC frames are
+/// tone-mapped to SDR. WGC hands over a frame only after its minimum update
+/// interval (about 16.7 ms) rounded up to whole refreshes: about 55 new
+/// frames a second on a 165 Hz screen and 48 on a 144 Hz one, 60 at 60, 120
+/// and 240 Hz. The stream gets its frame rate regardless, from REPEAT_FRAMES.
 #[cfg(windows)]
-fn screen_bin(target: &str, fps: u32, tail: &str) -> anyhow::Result<gst::Bin> {
-    let trial = format!("d3d11screencapturesrc capture-api=dxgi {target} ! fakesink");
-    let starts = gst::parse::launch(&trial).is_ok_and(|p| {
-        let ok = p.set_state(gst::State::Paused).is_ok();
-        let _ = p.set_state(gst::State::Null);
-        ok
-    });
-    if starts {
-        return bin_from(&format!(
-            "d3d11screencapturesrc capture-api=dxgi show-cursor=true {target} ! {} ! {tail}",
-            rate_filter(fps)
-        ));
-    }
-    tracing::warn!("DXGI Desktop Duplication does not start for {target}; capturing with WGC");
+fn wgc_bin(target: &str, fps: u32, tail: &str) -> anyhow::Result<gst::Bin> {
     Ok(follow_input_size(bin_from(&format!(
         "d3d11screencapturesrc capture-api=wgc show-cursor=true {target} ! {} ! {} ! {tail}",
         rate_filter(fps),
@@ -316,23 +309,23 @@ async fn open_source(source: &VideoSource, fps: u32, copy: bool) -> anyhow::Resu
             ))?))
         }
         #[cfg(windows)]
-        VideoSource::Monitor(i) => Ok(Capture::plain(screen_bin(
+        VideoSource::Monitor(i) => Ok(Capture::plain(wgc_bin(
             &format!("monitor-index={i}"),
             fps,
             tail,
         )?)),
         #[cfg(windows)]
-        VideoSource::MonitorHandle(h) => Ok(Capture::plain(screen_bin(
+        VideoSource::MonitorHandle(h) => Ok(Capture::plain(wgc_bin(
             &format!("monitor-handle={h}"),
             fps,
             tail,
         )?)),
         #[cfg(windows)]
-        VideoSource::Window(hwnd) => Ok(Capture::plain(follow_input_size(bin_from(&format!(
-            "d3d11screencapturesrc capture-api=wgc show-cursor=true window-handle={hwnd} ! {} ! {} ! {tail}",
-            rate_filter(fps),
-            REPEAT_FRAMES
-        ))?))),
+        VideoSource::Window(hwnd) => Ok(Capture::plain(wgc_bin(
+            &format!("window-handle={hwnd}"),
+            fps,
+            tail,
+        )?)),
     }
 }
 
