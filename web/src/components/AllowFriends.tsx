@@ -1,38 +1,67 @@
-import { Check, UserPlus } from 'lucide-react';
+import clsx from 'clsx';
+import { Cast, DoorOpen, Minus, UserPlus, type LucideIcon } from 'lucide-react';
 import { useAccount } from '@/api/account';
 import { useFriends } from '@/api/friends';
-import { useAllowed, useSetAllowed } from '@/api/rooms';
+import { useAllowed, useRemoveAllowed, useSetAllowed } from '@/api/rooms';
 import type { User } from '@/api/types.gen';
 import { Button } from './ui';
 
+type Access = 'none' | 'room' | 'stream';
+
+const levels: { access: Access; label: string; title: string; icon: LucideIcon; on: string }[] = [
+  { access: 'none', label: 'Off', title: 'Not on your allowed list', icon: Minus, on: 'bg-raised text-fg' },
+  { access: 'room', label: 'Room', title: 'Can always enter your room', icon: DoorOpen, on: 'bg-accent/20 text-accent' },
+  { access: 'stream', label: 'Co-stream', title: 'Can enter your room and stream in it', icon: Cast, on: 'bg-accent-strong text-white' },
+];
+
 /**
- * One click to let a friend into the user's link room: a button that adds
- * them to its allowed list, or says they already are on it.
+ * How far a friend may go in the user's link room, changed in one click: not
+ * at all, in (on its allowed list), or in and streaming (a co-streamer).
  */
-export function AllowInRoomButton({ user }: { user: User }) {
+export function RoomAccess({ user }: { user: User }) {
   const account = useAccount();
   const slug = account.data?.roomSlug ?? '';
-  const allowed = useAllowedIn(slug);
-  const allow = useSetAllowed(slug);
+  const allowed = useAllowed(slug, slug !== '');
+  const set = useSetAllowed(slug);
+  const remove = useRemoveAllowed(slug);
   if (!slug || !allowed.data) return null;
+  const entry = allowed.data.find((a) => a.user.id === user.id);
+  const current: Access = !entry ? 'none' : entry.canStream ? 'stream' : 'room';
+  const error = set.error ?? remove.error;
 
-  if (allowed.data.has(user.id)) {
-    return (
-      <span className="flex items-center gap-1 text-xs text-muted" title="On your room's allowed list">
-        <Check className="size-3.5" aria-hidden /> Allowed in your room
-      </span>
-    );
+  function choose(access: Access) {
+    if (access === current) return;
+    if (access === 'none') remove.mutate(user.handle);
+    else set.mutate({ handle: user.handle, canStream: access === 'stream' });
   }
+
   return (
-    <Button
-      variant="secondary"
-      className="h-7 px-2 text-xs"
-      disabled={allow.isPending}
-      title={allow.error?.message}
-      onClick={() => allow.mutate({ handle: user.handle, canStream: false })}
-    >
-      <UserPlus className="size-3.5" aria-hidden /> Allow in your room
-    </Button>
+    <span className="flex flex-wrap items-center gap-2">
+      <span
+        role="radiogroup"
+        aria-label={`${user.displayName} in your room`}
+        className="inline-flex gap-0.5 rounded-md border border-line bg-bg p-0.5"
+      >
+        {levels.map(({ access, label, title, icon: Icon, on }) => (
+          <button
+            key={access}
+            type="button"
+            role="radio"
+            aria-checked={access === current}
+            title={title}
+            disabled={set.isPending || remove.isPending}
+            onClick={() => choose(access)}
+            className={clsx(
+              'inline-flex h-6 items-center gap-1 rounded px-2 text-xs font-semibold transition-colors disabled:cursor-wait',
+              access === current ? on : 'text-muted hover:text-fg',
+            )}
+          >
+            <Icon className="size-3.5" aria-hidden /> {label}
+          </button>
+        ))}
+      </span>
+      {error && <span className="text-xs text-danger">{error.message}</span>}
+    </span>
   );
 }
 

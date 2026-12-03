@@ -1,5 +1,5 @@
-import { Search, X } from 'lucide-react';
-import { useEffect, useId, useState, type FormEvent, type ReactNode } from 'react';
+import { MoreHorizontal, Play, Search, X } from 'lucide-react';
+import { useEffect, useId, useRef, useState, type ButtonHTMLAttributes, type FormEvent, type ReactNode } from 'react';
 import { Link, useLocation, useNavigate } from 'react-router';
 import { useAccount } from '@/api/account';
 import { ApiError } from '@/api/client';
@@ -18,8 +18,8 @@ import {
   useUnfriend,
 } from '@/api/friends';
 import type { LiveFriend, User, UserRelation } from '@/api/types.gen';
-import { AllowInRoomButton } from '@/components/AllowFriends';
-import { Button, InfoTip, Input } from '@/components/ui';
+import { RoomAccess } from '@/components/AllowFriends';
+import { Button, buttonClass, InfoTip, Input } from '@/components/ui';
 
 /** The search parameter that opens the friends panel over the current page. */
 const PARAM = 'friends';
@@ -127,20 +127,23 @@ function Avatar({ user }: { user: User }) {
   );
 }
 
-/** A person with actions on the right. */
-function Row({ user, detail, children }: { user: User; detail?: ReactNode; children?: ReactNode }) {
+/** A person with actions on the right, and more under their name. */
+function Row({ user, detail, children, footer }: { user: User; detail?: ReactNode; children?: ReactNode; footer?: ReactNode }) {
   return (
-    <li className="flex flex-wrap items-center justify-between gap-3 py-2.5 text-sm first:pt-0 last:pb-0">
-      <span className="flex min-w-0 items-center gap-3">
-        <Avatar user={user} />
-        <span className="min-w-0">
-          <span className="block truncate">
-            <span className="font-semibold">{user.displayName}</span> <span className="text-muted">@{user.handle}</span>
+    <li className="py-2.5 text-sm first:pt-0 last:pb-0">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <span className="flex min-w-0 items-center gap-3">
+          <Avatar user={user} />
+          <span className="min-w-0">
+            <span className="block truncate">
+              <span className="font-semibold">{user.displayName}</span> <span className="text-muted">@{user.handle}</span>
+            </span>
+            {detail && <span className="block truncate text-xs text-muted">{detail}</span>}
           </span>
-          {detail && <span className="block truncate text-xs text-muted">{detail}</span>}
         </span>
-      </span>
-      <span className="flex flex-wrap items-center gap-2">{children}</span>
+        <span className="flex flex-wrap items-center gap-2">{children}</span>
+      </div>
+      {footer && <div className="mt-2 pl-11">{footer}</div>}
     </li>
   );
 }
@@ -289,7 +292,7 @@ function FriendList() {
   const list = friends.data?.friends ?? [];
 
   return (
-    <Section title="Your friends">
+    <Section title="Your friends" info="Choose who can always enter your room (Room), and who can also stream in it (Co-stream).">
       {friends.data && list.length === 0 && <p className="text-sm text-muted">No friends yet. Add someone above.</p>}
       <ul className="divide-y divide-line" aria-label="Friends">
         {list.map(({ user, since }) => {
@@ -298,6 +301,7 @@ function FriendList() {
             <Row
               key={user.id}
               user={user}
+              footer={<RoomAccess user={user} />}
               detail={
                 l ? (
                   <span className="flex items-center gap-1.5">
@@ -312,33 +316,76 @@ function FriendList() {
               }
             >
               {l && (
-                <Link to={`/r/${l.room.slug}`}>
-                  <Button className="h-7 px-2 text-xs">Watch</Button>
+                <Link to={`/r/${l.room.slug}`} className={buttonClass('primary', 'h-7 gap-1 px-2 text-xs')}>
+                  <Play className="size-3 fill-current" aria-hidden /> Watch
                 </Link>
               )}
-              <AllowInRoomButton user={user} />
-              <Button
-                variant="ghost"
-                className="h-7 px-2 text-xs"
-                disabled={unfriend.isPending}
-                onClick={() => confirm(`Remove ${user.displayName} from your friends?`) && unfriend.mutate(user.id)}
-              >
-                Unfriend
-              </Button>
-              <Button
-                variant="ghost"
-                className="h-7 px-2 text-xs"
-                disabled={block.isPending}
-                onClick={() => confirm(`Block ${user.displayName}? This also removes them from your friends.`) && block.mutate(user.id)}
-              >
-                Block
-              </Button>
+              <FriendMenu user={user}>
+                <MenuItem
+                  disabled={unfriend.isPending}
+                  onClick={() => confirm(`Remove ${user.displayName} from your friends?`) && unfriend.mutate(user.id)}
+                >
+                  Unfriend
+                </MenuItem>
+                <MenuItem
+                  danger
+                  disabled={block.isPending}
+                  onClick={() => confirm(`Block ${user.displayName}? This also removes them from your friends.`) && block.mutate(user.id)}
+                >
+                  Block
+                </MenuItem>
+              </FriendMenu>
             </Row>
           );
         })}
       </ul>
       <Failure error={unfriend.error ?? block.error} />
     </Section>
+  );
+}
+
+/** A ⋯ button that opens a menu of the less common actions on a friend. */
+function FriendMenu({ user, children }: { user: User; children: ReactNode }) {
+  const [open, setOpen] = useState(false);
+  const menu = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    const close = (e: MouseEvent) => menu.current?.contains(e.target as Node) || setOpen(false);
+    document.addEventListener('mousedown', close);
+    return () => document.removeEventListener('mousedown', close);
+  }, [open]);
+
+  return (
+    <div ref={menu} className="relative">
+      <button
+        aria-label={`More for ${user.displayName}`}
+        aria-expanded={open}
+        className="flex size-7 items-center justify-center rounded-md text-muted hover:bg-raised hover:text-fg"
+        onClick={() => setOpen((o) => !o)}
+      >
+        <MoreHorizontal className="size-4" />
+      </button>
+      {open && (
+        <div
+          role="menu"
+          className="absolute right-0 z-10 mt-1 w-36 rounded-md border border-line bg-surface py-1 shadow-lg"
+          onClick={() => setOpen(false)}
+        >
+          {children}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function MenuItem({ danger, ...props }: ButtonHTMLAttributes<HTMLButtonElement> & { danger?: boolean }) {
+  return (
+    <button
+      role="menuitem"
+      className={`block w-full px-3 py-1.5 text-left text-sm hover:bg-raised disabled:opacity-50 ${danger ? 'text-danger' : ''}`}
+      {...props}
+    />
   );
 }
 
