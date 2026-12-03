@@ -40,29 +40,46 @@ function renderPlayer() {
 }
 
 test("leaving iOS's fullscreen player attaches the stream anew and plays it", async () => {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
   const play = vi.spyOn(HTMLMediaElement.prototype, 'play').mockResolvedValue();
   const { video, media } = renderPlayer();
   const attached: unknown[] = [media];
   Object.defineProperty(video, 'srcObject', { get: () => attached.at(-1), set: (m) => attached.push(m) });
+  const resume = () => screen.queryByRole('button', { name: 'Resume' });
 
   await act(async () => video.dispatchEvent(new Event('webkitendfullscreen')));
   expect(attached).toEqual([media, null, media]);
   expect(play).toHaveBeenCalledOnce();
-  expect(screen.queryByRole('button', { name: 'Resume' })).not.toBeInTheDocument();
+
+  // iOS pauses it a moment later: it plays again, once.
+  await act(async () => fireEvent.pause(video));
+  expect(play).toHaveBeenCalledTimes(2);
+  expect(resume()).not.toBeInTheDocument();
+  fireEvent.pause(video);
+  expect(resume()).toBeInTheDocument();
+  fireEvent.playing(video);
+
+  // A pause well after leaving is not iOS's.
+  await act(async () => video.dispatchEvent(new Event('webkitendfullscreen')));
+  act(() => vi.advanceTimersByTime(2000));
+  fireEvent.pause(video);
+  expect(play).toHaveBeenCalledTimes(3);
+  expect(resume()).toBeInTheDocument();
 });
 
 test('a video the browser stopped on its own offers to resume', async () => {
-  const play = vi.spyOn(HTMLMediaElement.prototype, 'play').mockRejectedValue(new DOMException('', 'NotAllowedError'));
+  const play = vi.spyOn(HTMLMediaElement.prototype, 'play').mockResolvedValue();
   const { video } = renderPlayer();
 
-  // iOS refuses to play sound without a tap.
-  await act(async () => video.dispatchEvent(new Event('webkitendfullscreen')));
+  // E.g. paused from the lock screen.
+  fireEvent.pause(video);
   fireEvent.click(screen.getByRole('button', { name: 'Resume' }));
-  expect(play).toHaveBeenCalledTimes(2);
+  expect(play).toHaveBeenCalledOnce();
   fireEvent.playing(video);
   expect(screen.queryByRole('button', { name: 'Resume' })).not.toBeInTheDocument();
 
-  // Or pauses the video, e.g. from the lock screen.
-  fireEvent.pause(video);
+  // Or iOS refuses to play sound without a tap.
+  play.mockRejectedValue(new DOMException('', 'NotAllowedError'));
+  await act(async () => video.dispatchEvent(new Event('webkitendfullscreen')));
   expect(screen.getByRole('button', { name: 'Resume' })).toBeInTheDocument();
 });
