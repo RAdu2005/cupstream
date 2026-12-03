@@ -156,3 +156,7 @@ export async function measureDownload(
 export function formatMbps(bps: number) {
   return bps >= 10e6 ? `${Math.round(bps / 1e6)} Mbps` : `${(bps / 1e6).toFixed(1)} Mbps`;
 }
+
+export function formatBitrate(bps: number) {
+  return bps >= 1e6 ? `${(bps / 1e6).toFixed(1)} Mbps` : `${Math.round(bps / 1e3)} kbps`;
+}

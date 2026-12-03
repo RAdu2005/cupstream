@@ -19,6 +19,11 @@ import type { RoomSessions } from './roomSessions';
 let capacity: number | null = null;
 let test: Promise<number | null> | null = null;
 
+/** The download capacity in bits per second, once estimated. */
+export function knownCapacity() {
+  return capacity;
+}
+
 /** Forgets the capacity estimate (tests). */
 export function resetCapacity() {
   capacity = null;

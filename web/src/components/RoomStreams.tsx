@@ -164,6 +164,8 @@ export function RoomStreams({ room, viewerStats }: { room: Room; viewerStats: Re
       compact={compact}
       badge={bw.verdict.struggling.includes(s.id) ? <StrugglingBadge stream={s} /> : undefined}
       quality={choiceOf(s.id)}
+      peer={() => sessions?.peers().get(s.id)}
+      viewerStats={viewerStats[s.id]}
       onQuality={(choice) => choose(s.id, choice)}
       onMute={(muted) => dispatch({ type: 'mute', id: s.id, muted })}
       onVolume={(volume) => dispatch({ type: 'volume', id: s.id, volume })}
@@ -224,7 +226,7 @@ export function RoomStreams({ room, viewerStats }: { room: Room; viewerStats: Re
                 onClickCapture={focusLayout ? undefined : () => dispatch({ type: 'focus', id: s.id })}
               >
                 {tile(s, !main)}
-                {main && <StreamInfo stream={s} room={room} viewerStats={viewerStats[s.id]} />}
+                {main && <StreamInfo stream={s} room={room} />}
               </div>
             );
           })}
@@ -337,8 +339,8 @@ function Toolbar({ view, dispatch }: { view: ViewState; dispatch: (a: ViewAction
   );
 }
 
-/** Who is streaming, their viewers, and for the streamer, how their viewers receive it. */
-function StreamInfo({ stream, room, viewerStats }: { stream: Stream; room: Room; viewerStats?: ViewerStats }) {
+/** Who is streaming and their viewers; the stats for nerds have the details. */
+function StreamInfo({ stream, room }: { stream: Stream; room: Room }) {
   const { data: me } = useMe();
   const end = useEndStream(room.slug);
   const own = me?.id === stream.user.id;
@@ -370,12 +372,6 @@ function StreamInfo({ stream, room, viewerStats }: { stream: Stream; room: Room;
           )}
         </div>
       </div>
-      {own && viewerStats && viewerStats.viewers > 0 && (
-        <p className="text-xs text-muted">
-          Your viewers receive {formatBitrate(viewerStats.bitrate / viewerStats.viewers)} each; worst packet loss{' '}
-          {(viewerStats.maxLossRatio * 100).toFixed(1)}%, worst round trip {Math.round(viewerStats.maxRttMs)} ms.
-        </p>
-      )}
       {own && stream.source === 'obs' && (stream.keyFrameInterval ?? 0) > slowKeyFrames && (
         <p className="text-sm text-muted">
           Your keyframe interval is about {Math.round(stream.keyFrameInterval ?? 0)} seconds, so new viewers wait that
@@ -384,10 +380,6 @@ function StreamInfo({ stream, room, viewerStats }: { stream: Stream; room: Room;
       )}
     </div>
   );
-}
-
-export function formatBitrate(bps: number) {
-  return bps >= 1e6 ? `${(bps / 1e6).toFixed(1)} Mbps` : `${Math.round(bps / 1e3)} kbps`;
 }
 
 // OBS ignores requests for keyframes, so its interval is what new viewers wait.
