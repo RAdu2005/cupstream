@@ -49,6 +49,8 @@ export function Player({ stream, session, muted, volume, paused, compact, badge,
   const [frames, setFrames] = useState(false);
   const [fullscreen, setFullscreen] = useState(false);
   const [stats, setStats] = useState(false);
+  /** The video stopped though the viewer did not pause it (iOS does this). */
+  const [halted, setHalted] = useState(false);
   const media = session?.media ?? null;
 
   // The controls show while the mouse moves over the video or rests on them,
@@ -74,6 +76,7 @@ export function Player({ stream, session, muted, volume, paused, compact, badge,
     if (!v || v.srcObject === media) return;
     v.srcObject = media;
     setFrames(false);
+    setHalted(false);
   }, [media]);
 
   useEffect(() => {
@@ -85,9 +88,17 @@ export function Player({ stream, session, muted, volume, paused, compact, badge,
     const onChange = () => setFullscreen(!!box.current && (doc.fullscreenElement ?? doc.webkitFullscreenElement) === box.current);
     document.addEventListener('fullscreenchange', onChange);
     document.addEventListener('webkitfullscreenchange', onChange);
-    // iOS pauses the video when it leaves its own fullscreen player.
+    // iOS pauses the video when it leaves its own fullscreen player, and the
+    // picture can stay frozen even once it plays again unless the stream is
+    // attached anew. Playing it with sound may need a tap: see `halted`.
     const v = video.current;
-    const resume = () => void v?.play().catch(() => undefined);
+    const resume = () => {
+      if (!v) return;
+      const media = v.srcObject;
+      v.srcObject = null;
+      v.srcObject = media;
+      v.play().catch(() => setHalted(true));
+    };
     v?.addEventListener('webkitendfullscreen', resume);
     return () => {
       document.removeEventListener('fullscreenchange', onChange);
@@ -139,6 +150,15 @@ export function Player({ stream, session, muted, volume, paused, compact, badge,
         <Play className="size-8" aria-hidden /> Resume
       </button>
     );
+  } else if (halted) {
+    overlay = (
+      <button
+        className="flex flex-col items-center gap-1 text-sm font-semibold"
+        onClick={() => void video.current?.play().catch(() => undefined)}
+      >
+        <Play className="size-8" aria-hidden /> Resume
+      </button>
+    );
   } else if (!frames) {
     overlay = <Loader2 className="size-6 animate-spin text-muted" aria-label="Connecting" />;
   }
@@ -175,8 +195,10 @@ export function Player({ stream, session, muted, volume, paused, compact, badge,
         playsInline
         muted={muted}
         aria-label={label}
+        onPause={() => setHalted(true)}
         onPlaying={() => {
           setFrames(true);
+          setHalted(false);
           reveal(); // so that touch screens show where the controls are
         }}
         onClick={() => {
