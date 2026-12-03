@@ -38,8 +38,16 @@ jobs:
             echo "::error::$GITHUB_REF_NAME is not on master"
             exit 1
           fi
-          echo "version=$version" >>"$GITHUB_OUTPUT"
           [[ $version == *-* ]] && prerelease=true || prerelease=false
+          # GitHub Pages keeps the first deployment of a commit: a second
+          # release of the same commit would leave the Linux repositories at
+          # the first one.
+          others=$(git tag --points-at "$GITHUB_SHA" 'app-v*' | grep -vxF "$GITHUB_REF_NAME" | grep -vE '^app-v[0-9.]+-' || true)
+          if [ "$prerelease" = false ] && [ -n "$others" ]; then
+            echo "::error::$GITHUB_REF_NAME is on the same commit as ${others//$'\n'/, }: release from a new commit"
+            exit 1
+          fi
+          echo "version=$version" >>"$GITHUB_OUTPUT"
           echo "prerelease=$prerelease" >>"$GITHUB_OUTPUT"
 
   # The same checks and builds as for a pull request, with the version.
