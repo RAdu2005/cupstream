@@ -84,6 +84,23 @@ pub struct Settings {
     pub low_quality: bool,
     /// What to capture on X11 and Windows: "monitor:<n>", "window:<id>".
     pub source: Option<String>,
+    /// Where the window's Go live, the tray and the hotkey stream.
+    pub room: RoomChoice,
+}
+
+/// A room chosen in the window. A chosen room the user may no longer stream
+/// in, or the voice channel's while they are in none, falls back to their
+/// own.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", tag = "kind")]
+pub enum RoomChoice {
+    /// The user's link room.
+    #[default]
+    Mine,
+    /// The room of the Discord voice channel the user is in.
+    Voice,
+    /// Someone else's room that lets the user co-stream.
+    Room { slug: String },
 }
 
 impl Default for Settings {
@@ -101,6 +118,7 @@ impl Default for Settings {
             hotkey: "Ctrl+Shift+F9".into(),
             low_quality: true,
             source: None,
+            room: RoomChoice::Mine,
         }
     }
 }
@@ -149,5 +167,26 @@ impl Settings {
         }
         std::fs::write(path, serde_json::to_string_pretty(self)?)?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn room_choice() {
+        // Settings from before the choice stream to the user's room.
+        let old: Settings = serde_json::from_str(r#"{"preset":"720p30"}"#).unwrap();
+        assert_eq!(old.room, RoomChoice::Mine);
+
+        let room = RoomChoice::Room { slug: "ana".into() };
+        let json = serde_json::to_value(&room).unwrap();
+        assert_eq!(json, serde_json::json!({"kind": "room", "slug": "ana"}));
+        assert_eq!(serde_json::from_value::<RoomChoice>(json).unwrap(), room);
+        assert_eq!(
+            serde_json::from_str::<RoomChoice>(r#"{"kind":"voice"}"#).unwrap(),
+            RoomChoice::Voice
+        );
     }
 }

@@ -91,9 +91,11 @@ func (q *Queries) CreateUser(ctx context.Context, arg CreateUserParams) (User, e
 }
 
 const createUserSettings = `-- name: CreateUserSettings :exec
-INSERT INTO user_settings (user_id) VALUES (?) ON CONFLICT DO NOTHING
+INSERT INTO user_settings (user_id, start_mode) VALUES (?, 'link') ON CONFLICT DO NOTHING
 `
 
+// New accounts stream to their link room; the column's default, Discord
+// (auto), is what accounts from before had.
 func (q *Queries) CreateUserSettings(ctx context.Context, userID string) error {
 	_, err := q.db.ExecContext(ctx, createUserSettings, userID)
 	return err

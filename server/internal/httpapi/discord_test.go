@@ -41,6 +41,10 @@ func (e *testEnv) linkDiscord(t *testing.T, u api.User, discordID string, member
 	if err := e.db.CreateIdentity(ctx, store.CreateIdentityParams{Provider: oauth.Discord, Subject: discordID, UserID: u.ID, Username: discordID, CreatedAt: time.Now().Unix()}); err != nil {
 		t.Fatal(err)
 	}
+	// New accounts stream to their link room; these follow Discord.
+	if err := e.db.UpdateUserSettings(ctx, store.UpdateUserSettingsParams{StartMode: "discord_auto", ObsFallback: "link", UserID: u.ID}); err != nil {
+		t.Fatal(err)
+	}
 	if member {
 		if err := e.db.UpsertUserGuild(ctx, store.UpsertUserGuildParams{UserID: u.ID, GuildID: "g", Name: "Friends"}); err != nil {
 			t.Fatal(err)

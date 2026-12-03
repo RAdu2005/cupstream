@@ -74,7 +74,9 @@ DELETE FROM identities WHERE user_id = ? AND provider = ?;
 UPDATE identities SET user_id = sqlc.arg(to_user) WHERE provider = sqlc.arg(provider) AND subject = sqlc.arg(subject);
 
 -- name: CreateUserSettings :exec
-INSERT INTO user_settings (user_id) VALUES (?) ON CONFLICT DO NOTHING;
+-- New accounts stream to their link room; the column's default, Discord
+-- (auto), is what accounts from before had.
+INSERT INTO user_settings (user_id, start_mode) VALUES (?, 'link') ON CONFLICT DO NOTHING;
 
 -- name: GetUserSettings :one
 SELECT * FROM user_settings WHERE user_id = ?;

@@ -58,7 +58,7 @@ func TestSignUpCreatesAccountAndRoom(t *testing.T) {
 		t.Fatalf("link room: %+v, %v", room, err)
 	}
 	settings, err := db.GetUserSettings(ctx, u.ID)
-	if err != nil || settings.StartMode != "discord_auto" || settings.ObsFallback != "link" {
+	if err != nil || settings.StartMode != "link" || settings.ObsFallback != "link" {
 		t.Fatalf("settings: %+v, %v", settings, err)
 	}
 
