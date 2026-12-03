@@ -7,6 +7,7 @@ mod encoders;
 mod keychain;
 mod realtime;
 mod settings;
+mod update;
 
 use cupstream_client::{Account, ApiError, Client, Destination, SignIn, StartOptions, User};
 use cupstream_media::capture::{self, VideoSource};
@@ -59,6 +60,8 @@ pub struct Status {
     pub error: Option<String>,
     /// Why the hotkey does not work, if it does not.
     pub hotkey_error: Option<String>,
+    /// A newer release of the app, when there is one.
+    pub update: Option<update::UpdateView>,
 }
 
 /// The low-quality version as the window shows it.
@@ -298,6 +301,8 @@ pub struct Core {
     encoders_path: PathBuf,
     encoder_check: Mutex<EncoderCheck>,
     toggle_item: Mutex<Option<MenuItem<tauri::Wry>>>,
+    /// The newer release found by the last check.
+    update: Mutex<Option<update::Found>>,
 }
 
 /// Where the check of the encoders stands.
@@ -406,6 +411,58 @@ impl Core {
         }
     }
 
+    /// Looks for a newer release now and every few hours after.
+    async fn watch_updates(self: Arc<Self>) {
+        loop {
+            let installing = self
+                .status
+                .lock()
+                .unwrap()
+                .update
+                .as_ref()
+                .is_some_and(|u| u.installing);
+            if !installing {
+                match update::check(&self.app).await {
+                    Ok(Some(found)) => {
+                        tracing::info!("version {} is available", found.version);
+                        let view = found.view();
+                        *self.update.lock().unwrap() = Some(found);
+                        self.update_status(|s| s.update = Some(view));
+                    }
+                    Ok(None) => {}
+                    Err(e) => tracing::warn!("checking for updates failed: {e:#}"),
+                }
+            }
+            tokio::time::sleep(update::INTERVAL).await;
+        }
+    }
+
+    /// Installs the newer release (Windows), which restarts the app. Not
+    /// while live: the installer ends the app.
+    async fn install_update(&self) -> anyhow::Result<()> {
+        if self.status.lock().unwrap().phase != "idle" {
+            anyhow::bail!("End your stream first.");
+        }
+        let found = self
+            .update
+            .lock()
+            .unwrap()
+            .clone()
+            .ok_or_else(|| anyhow::anyhow!("There is no update."))?;
+        self.update_status(|s| {
+            if let Some(u) = &mut s.update {
+                u.installing = true;
+            }
+        });
+        let result = update::install(found).await;
+        self.update_status(|s| {
+            if let Some(u) = &mut s.update {
+                u.installing = false;
+            }
+        });
+        result
+    }
+
     fn forget_session(&self) {
         self.release_held(None);
         *self.realtime.lock().unwrap() = None;
@@ -415,6 +472,7 @@ impl Core {
         self.update_status(|s| {
             *s = Status {
                 hotkey_error: s.hotkey_error.clone(),
+                update: s.update.clone(),
                 ..idle_status()
             }
         });
@@ -1314,6 +1372,11 @@ fn open_room(core: State<'_, Arc<Core>>) -> CmdResult<()> {
 }
 
 #[tauri::command]
+async fn install_update(core: State<'_, Arc<Core>>) -> CmdResult<()> {
+    core.install_update().await.map_err(Into::into)
+}
+
+#[tauri::command]
 async fn quit(core: State<'_, Arc<Core>>) -> CmdResult<()> {
     core.stop(None).await;
     core.app.exit(0);
@@ -1387,7 +1450,7 @@ pub fn run() {
         )
         .init();
 
-    tauri::Builder::default()
+    let builder = tauri::Builder::default()
         // A second launch (or a cupstream:// link) goes to the running app.
         .plugin(tauri_plugin_single_instance::init(|app, _, _| {
             if let Some(core) = app.try_state::<Arc<Core>>() {
@@ -1397,7 +1460,10 @@ pub fn run() {
         .plugin(tauri_plugin_deep_link::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_clipboard_manager::init())
-        .plugin(tauri_plugin_global_shortcut::Builder::new().build())
+        .plugin(tauri_plugin_global_shortcut::Builder::new().build());
+    #[cfg(windows)]
+    let builder = builder.plugin(tauri_plugin_updater::Builder::new().build());
+    builder
         .setup(|app| {
             cupstream_media::init()?;
             let config_dir = app.path().app_config_dir()?;
@@ -1418,6 +1484,7 @@ pub fn run() {
                 encoders_path: config_dir.join("encoders.json"),
                 encoder_check: Mutex::default(),
                 toggle_item: Mutex::default(),
+                update: Mutex::default(),
             });
             app.manage(core.clone());
             core.check_encoders(false);
@@ -1446,6 +1513,8 @@ pub fn run() {
                     }
                 }
             });
+
+            tauri::async_runtime::spawn(core.clone().watch_updates());
 
             let c = core.clone();
             tauri::async_runtime::spawn(async move {
@@ -1491,6 +1560,7 @@ pub fn run() {
             set_visibility,
             copy_link,
             open_room,
+            install_update,
             quit,
         ])
         .run(tauri::generate_context!())

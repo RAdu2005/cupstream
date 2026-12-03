@@ -1,0 +1,160 @@
+name: App release
+
+# An app-v<version> tag on master releases the desktop app
+# (docs/desktop-app.md): a GitHub release with the Windows installer, the
+# Linux packages and latest.json, which the app's updater on Windows reads;
+# and CupStream's apt, dnf and pacman repositories on GitHub Pages, from
+# which Linux systems update it. A pre-release (app-v1.2.0-beta.1) gets only
+# the GitHub release: installed apps do not update to it.
+#
+# The signing keys are in the `release` environment, which only app-v* tags
+# can use.
+on:
+  push:
+    tags: ['app-v*']
+
+concurrency:
+  group: app-release
+  cancel-in-progress: false
+
+jobs:
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      prerelease: ${{ steps.version.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - id: version
+        run: |
+          version=${GITHUB_REF_NAME#app-v}
+          if ! [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]]; then
+            echo "::error::$GITHUB_REF_NAME is not app-v<major>.<minor>.<patch>[-<pre-release>]"
+            exit 1
+          fi
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/master; then
+            echo "::error::$GITHUB_REF_NAME is not on master"
+            exit 1
+          fi
+          echo "version=$version" >>"$GITHUB_OUTPUT"
+          [[ $version == *-* ]] && prerelease=true || prerelease=false
+          echo "prerelease=$prerelease" >>"$GITHUB_OUTPUT"
+
+  # The same checks and builds as for a pull request, with the version.
+  build:
+    needs: version
+    uses: ./.github/workflows/companion.yml
+    with:
+      version: ${{ needs.version.outputs.version }}
+
+  arch:
+    needs: [version, build]
+    if: needs.version.outputs.prerelease == 'false'
+    runs-on: ubuntu-latest
+    container: archlinux:base-devel
+    environment: release
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: cupstream-app-linux
+          path: linux
+      - name: Package and repository
+        env:
+          PACKAGES_GPG_KEY: ${{ secrets.PACKAGES_GPG_KEY }}
+        run: |
+          printf '%s\n' "$PACKAGES_GPG_KEY" | gpg --batch --import
+          PACKAGES_KEY=$(gpg --list-secret-keys --with-colons | awk -F: '/^fpr/ { print $10; exit }')
+          export PACKAGES_KEY
+          bash companion/scripts/package-arch.sh linux/deb/*.deb "${{ needs.version.outputs.version }}" arch
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pacman-repo
+          path: arch
+
+  publish:
+    needs: [version, build, arch]
+    # The arch job is skipped for a pre-release.
+    if: ${{ !cancelled() && needs.build.result == 'success' && needs.arch.result != 'failure' }}
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      PRERELEASE: ${{ needs.version.outputs.prerelease }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: '{cupstream-app-windows,cupstream-app-linux,pacman-repo}'
+      # Fixed names, so that the website links the latest release's files.
+      - name: Release files
+        run: |
+          mkdir release
+          cp cupstream-app-windows/*-setup.exe release/CupStream-setup.exe
+          cp cupstream-app-linux/deb/*.deb release/cupstream_amd64.deb
+          cp cupstream-app-linux/rpm/*.rpm release/cupstream.x86_64.rpm
+      - uses: jdx/mise-action@v5
+        with:
+          working_directory: companion
+      - name: Updater signature
+        working-directory: companion/app
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          npm ci --no-audit --no-fund
+          npx tauri signer sign ../../release/CupStream-setup.exe
+      - name: latest.json
+        run: |
+          jq -n \
+            --arg version "$VERSION" \
+            --arg date "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+            --arg signature "$(cat release/CupStream-setup.exe.sig)" \
+            --arg url "https://github.com/$GITHUB_REPOSITORY/releases/download/$GITHUB_REF_NAME/CupStream-setup.exe" \
+            '{version: $version, pub_date: $date, platforms: {"windows-x86_64": {signature: $signature, url: $url}}}' \
+            >release/latest.json
+          cat release/latest.json
+      - name: Repositories
+        if: env.PRERELEASE == 'false'
+        env:
+          PACKAGES_GPG_KEY: ${{ secrets.PACKAGES_GPG_KEY }}
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends apt-utils rpm createrepo-c
+          printf '%s\n' "$PACKAGES_GPG_KEY" | gpg --batch --import
+          PACKAGES_KEY=$(gpg --list-secret-keys --with-colons | awk -F: '/^fpr/ { print $10; exit }')
+          export PACKAGES_KEY
+          # Signs the release's rpm too, before it is uploaded.
+          bash companion/scripts/package-repos.sh release/cupstream_amd64.deb release/cupstream.x86_64.rpm pacman-repo site
+      - name: GitHub release
+        run: |
+          args=(--title "CupStream app $VERSION" --generate-notes --verify-tag)
+          previous=$(git describe --tags --abbrev=0 --match 'app-v*' "$GITHUB_SHA^" 2>/dev/null || true)
+          [ -n "$previous" ] && args+=(--notes-start-tag "$previous")
+          if [ "$PRERELEASE" = true ]; then args+=(--prerelease --latest=false); else args+=(--latest); fi
+          gh release create "$GITHUB_REF_NAME" "${args[@]}" release/*
+      - if: env.PRERELEASE == 'false'
+        uses: actions/upload-pages-artifact@v5
+        with:
+          path: site
+
+  pages:
+    needs: [version, publish]
+    if: needs.version.outputs.prerelease == 'false'
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - id: deploy
+        uses: actions/deploy-pages@v5

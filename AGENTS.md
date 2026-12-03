@@ -13,7 +13,7 @@ Rules for coding agents (and a summary for people). The README has the layout, t
 - Keep your pull request mergeable until it merges. When `master` moves and it conflicts or a check fails, rebase onto `master`, run the tests again and push with `--force-with-lease`, without waiting to be told. If your tools can watch a pull request (in T3 Code, `watch_pull_request`), watch yours after opening it and stop once it is merged or closed.
 - All worktrees share the remote-tracking branches, so `origin/master` can move while you work. Fetch, then rebase onto it; never `git reset` against it without checking what it points to now.
 - The main checkout (the repository's first worktree) stays on `master`, clean. `scripts/tidy.sh` (a systemd user timer, or `make tidy`) fast-forwards it and deletes local branches whose pull request was merged; GitHub deletes the remote branch on merge. Do not commit or switch branches there.
-- Tags `v*` publish a GitHub release. Create one only when asked.
+- Tags `v*` publish a GitHub release of the server; tags `app-v*` release the desktop app to its users, who update to it ([docs/desktop-app.md](docs/desktop-app.md)). Create either only when asked.
 
 ## Deployment
 

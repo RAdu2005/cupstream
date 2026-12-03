@@ -1,0 +1,6 @@
+# CupStream's repository: installed with the app, so that the system's
+# updates update it. Removing the app removes this file.
+Types: deb
+URIs: https://radu2005.github.io/cupstream/apt/
+Suites: ./
+Signed-By: /usr/share/keyrings/cupstream.asc

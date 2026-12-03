@@ -1,4 +1,4 @@
-import { AlertTriangle, Copy, Download, ExternalLink, Info, Monitor, MonitorUp, Radio, RefreshCw, X } from 'lucide-react';
+import { AlertTriangle, Copy, ExternalLink, Info, Monitor, MonitorUp, Radio, RefreshCw, X } from 'lucide-react';
 import { useQuery } from '@tanstack/react-query';
 import { useEffect, useId, useRef, useState, useSyncExternalStore, type ReactNode } from 'react';
 import { Link, matchPath, useLocation } from 'react-router';
@@ -31,6 +31,7 @@ import {
   type Resolution,
   type Warning,
 } from '@/lib/capture';
+import { AppDownload } from './AppDownload';
 import { Button, Field, InfoTip } from './ui';
 
 export function useBroadcast() {
@@ -90,32 +91,15 @@ function Option(props: { icon: ReactNode; title: string; badge?: string; info?: 
   );
 }
 
-function desktopOS(): 'Windows' | 'Linux' | null {
-  const ua = navigator.userAgent;
-  if (/Windows/.test(ua)) return 'Windows';
-  if (/Linux/.test(ua) && !/Android/.test(ua)) return 'Linux';
-  return null;
-}
-
-// TODO(desktop app): detect the running app over the realtime socket, start
-// it with a cupstream:// link, and link the download for this system.
+// TODO(desktop app): detect the running app over the realtime socket and
+// start it with a cupstream:// link instead of offering the download.
 function AppOption() {
-  const os = desktopOS();
   return (
-    <Option
-      icon={<Monitor className="size-4 text-accent" aria-hidden />}
-      title="CupStream app"
-      badge="Recommended"
-      info="Hardware encoding, a picker for screens and windows, and your computer’s sound without your Discord call."
-    >
-      <div className="flex flex-wrap items-center gap-3">
-        <Button variant="secondary" disabled>
-          <Download className="size-4" aria-hidden /> {os ? `Download for ${os}` : 'Download'}
-        </Button>
-        <span className="text-sm text-muted">
-          {os ? 'Coming soon.' : 'Coming soon, for Windows and Linux.'}
-        </span>
-      </div>
+    <Option icon={<Monitor className="size-4 text-accent" aria-hidden />} title="CupStream app" badge="Recommended">
+      <p className="text-sm text-muted">
+        Hardware encoding, a picker for screens and windows, and your computer’s sound without your Discord call.
+      </p>
+      <AppDownload />
     </Option>
   );
 }

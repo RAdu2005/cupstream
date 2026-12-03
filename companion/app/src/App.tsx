@@ -99,6 +99,7 @@ export function App() {
           </Button>
         )}
       </header>
+      {status.update && <UpdateNotice update={status.update} idle={status.phase === 'idle'} />}
       {status.user ? (
         <Main
           status={status}
@@ -123,6 +124,33 @@ export function App() {
         <SignIn status={status} />
       )}
     </div>
+  );
+}
+
+/** A newer release: installed from here on Windows, by the system's updates on Linux. */
+function UpdateNotice({ update, idle }: { update: NonNullable<Status['update']>; idle: boolean }) {
+  const [error, setError] = useState<string | null>(null);
+  return (
+    <Card className="space-y-3 p-4">
+      <p className="text-sm">
+        CupStream {update.version} is available.
+        {!update.installable && ' Your system’s updates install it.'}
+      </p>
+      {update.installable && (
+        <Button
+          variant="secondary"
+          className="w-full"
+          disabled={!idle || update.installing}
+          onClick={() => {
+            setError(null);
+            commands.installUpdate().catch((e: unknown) => setError(errorMessage(e)));
+          }}
+        >
+          {update.installing ? 'Updating…' : idle ? 'Update and restart' : 'Update after your stream'}
+        </Button>
+      )}
+      {error && <p className="text-sm text-danger">{error}</p>}
+    </Card>
   );
 }
 

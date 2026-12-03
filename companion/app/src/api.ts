@@ -24,6 +24,8 @@ export interface Status {
   picker: boolean;
   /** What is shared can be chosen, and changed while live (not on X11). */
   chooseSource: boolean;
+  /** A newer release: the app installs it on Windows, the system's updates on Linux. */
+  update: { version: string; installable: boolean; installing: boolean } | null;
 }
 
 export type Preset = '720p30' | '1080p30' | '1080p60' | '1440p60' | '2160p60' | 'source';
@@ -113,6 +115,8 @@ export const commands = {
   setVisibility: (visibility: Account['visibility']) => invoke<void>('set_visibility', { visibility }),
   copyLink: () => invoke<void>('copy_link'),
   openRoom: () => invoke<void>('open_room'),
+  /** Installs the newer release and restarts the app (Windows). */
+  installUpdate: () => invoke<void>('install_update'),
   quit: () => invoke<void>('quit'),
 };
 
