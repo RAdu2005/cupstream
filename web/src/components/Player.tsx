@@ -38,6 +38,9 @@ type Props = {
 /** How long the controls stay after the last mouse move or tap. */
 const CONTROLS_MS = 3000;
 
+/** How long after leaving iOS's fullscreen player a pause is iOS's doing. */
+const LEAVING_FULLSCREEN_MS = 2000;
+
 type WebkitDocument = Document & { webkitFullscreenElement?: Element | null; webkitExitFullscreen?: () => void };
 type WebkitElement = HTMLElement & { webkitRequestFullscreen?: () => void };
 type WebkitVideo = HTMLVideoElement & { webkitEnterFullscreen?: () => void };
@@ -88,22 +91,36 @@ export function Player({ stream, session, muted, volume, paused, compact, badge,
     const onChange = () => setFullscreen(!!box.current && (doc.fullscreenElement ?? doc.webkitFullscreenElement) === box.current);
     document.addEventListener('fullscreenchange', onChange);
     document.addEventListener('webkitfullscreenchange', onChange);
-    // iOS pauses the video when it leaves its own fullscreen player, and the
-    // picture can stay frozen even once it plays again unless the stream is
-    // attached anew. Playing it with sound may need a tap: see `halted`.
+    // iOS pauses the video when it leaves its own fullscreen player, a moment
+    // after saying so, and the picture can stay frozen even once it plays
+    // again unless the stream is attached anew. The first pause shortly after
+    // is undone; any other shows the Resume button (see `halted`).
     const v = video.current;
-    const resume = () => {
+    let leaving: ReturnType<typeof setTimeout> | undefined;
+    const play = () => v?.play().catch(() => setHalted(true));
+    const onEnd = () => {
       if (!v) return;
       const media = v.srcObject;
       v.srcObject = null;
       v.srcObject = media;
-      v.play().catch(() => setHalted(true));
+      clearTimeout(leaving);
+      leaving = setTimeout(() => (leaving = undefined), LEAVING_FULLSCREEN_MS);
+      void play();
     };
-    v?.addEventListener('webkitendfullscreen', resume);
+    const onPause = () => {
+      if (!leaving) return setHalted(true);
+      clearTimeout(leaving);
+      leaving = undefined;
+      void play();
+    };
+    v?.addEventListener('webkitendfullscreen', onEnd);
+    v?.addEventListener('pause', onPause);
     return () => {
       document.removeEventListener('fullscreenchange', onChange);
       document.removeEventListener('webkitfullscreenchange', onChange);
-      v?.removeEventListener('webkitendfullscreen', resume);
+      v?.removeEventListener('webkitendfullscreen', onEnd);
+      v?.removeEventListener('pause', onPause);
+      clearTimeout(leaving);
     };
   }, []);
 
@@ -195,7 +212,6 @@ export function Player({ stream, session, muted, volume, paused, compact, badge,
         playsInline
         muted={muted}
         aria-label={label}
-        onPause={() => setHalted(true)}
         onPlaying={() => {
           setFrames(true);
           setHalted(false);
