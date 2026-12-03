@@ -1,0 +1,28 @@
+--- a/sys/d3d11/gstd3d11winrtcapture.cpp
++++ b/sys/d3d11/gstd3d11winrtcapture.cpp
+@@ -541,6 +541,25 @@
+   if (session3)
+     session3->put_IsBorderRequired (self->show_border);
+ 
++  /* By default WGC hands over at most one frame per 16.7 ms, rounded up to
++   * whole refreshes: about 55 frames a second on a 165 Hz screen, 48 on a
++   * 144 Hz one. The source already paces its output to the negotiated frame
++   * rate, so let WGC deliver every 8 ms (at least 60 frames a second at any
++   * common refresh rate) when the session allows it (Windows 11 24H2). */
++  {
++    ComPtr < IGraphicsCaptureSession5 > session5;
++    inner->session.As (&session5);
++    if (session5) {
++      TimeSpan interval;
++      interval.Duration = 8 * 10000;     /* 100 ns units */
++      hr = session5->put_MinUpdateInterval (interval);
++      if (!gst_d3d11_result (hr, self->device))
++        GST_WARNING_OBJECT (self, "Could not set MinUpdateInterval");
++    } else {
++      GST_DEBUG_OBJECT (self, "IGraphicsCaptureSession5 is not available");
++    }
++  }
++
+   hr = inner->session->StartCapture ();
+   if (!gst_d3d11_result (hr, self->device)) {
+     GST_ERROR_OBJECT (self, "Could not start capture");

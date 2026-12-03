@@ -3,7 +3,10 @@ Builds the trimmed GStreamer runtime for the Windows installer: the plugins
 in gstreamer-plugins.txt, and every DLL from the GStreamer installation that
 they or the app load, found by following their imports (dumpbin).
 
-  gstreamer-bundle.ps1 -GstRoot C:\gstreamer -Exe target\debug\cupstream-cli.exe -Out app\src-tauri\gstreamer
+  gstreamer-bundle.ps1 -GstRoot C:\gstreamer -Exe target\debug\cupstream-cli.exe -Out app\src-tauri\gstreamer -Patched gstreamer-patched
+
+-Patched: a directory of plugins built by gstreamer-patched-plugins.ps1,
+which replace the installation's.
 
 The result: <Out>\bin\*.dll (installed next to cupstream-app.exe) and
 <Out>\gstreamer-1.0\*.dll (the plugins). The app finds them at startup
@@ -12,7 +15,8 @@ The result: <Out>\bin\*.dll (installed next to cupstream-app.exe) and
 param(
   [Parameter(Mandatory)] [string]$GstRoot,
   [Parameter(Mandatory)] [string]$Exe,
-  [Parameter(Mandatory)] [string]$Out
+  [Parameter(Mandatory)] [string]$Out,
+  [string]$Patched
 )
 $ErrorActionPreference = 'Stop'
 
@@ -34,6 +38,10 @@ $queue.Enqueue((Resolve-Path $Exe).Path)
 foreach ($p in $plugins) {
   $file = Join-Path $pluginDir "gst$p.dll"
   if (-not (Test-Path $file)) { throw "plugin $p is not in $pluginDir" }
+  if ($Patched -and (Test-Path (Join-Path $Patched "gst$p.dll"))) {
+    $file = (Resolve-Path (Join-Path $Patched "gst$p.dll")).Path
+    "patched: gst$p.dll"
+  }
   Copy-Item $file "$Out\gstreamer-1.0\"
   $queue.Enqueue($file)
 }

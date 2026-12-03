@@ -32,7 +32,7 @@ The app checks every installed encoder by encoding a few test frames with it int
 
 ## Windows installer
 
-The NSIS installer (per user, no administrator rights) includes a trimmed GStreamer runtime: only the plugins the app uses (capture, the encoders, WebRTC, Opus, WASAPI), listed in `companion/scripts/gstreamer-plugins.txt`, and the DLLs they need. The app uses only that runtime, so it works without GStreamer installed and is not disturbed by one that is. CI builds the bundle with `companion/scripts/gstreamer-bundle.ps1`, installs the result and runs `cupstream-cli check` against it; [companion/README.md](../companion/README.md) has the details.
+The NSIS installer (per user, no administrator rights) includes a trimmed GStreamer runtime: only the plugins the app uses (capture, the encoders, WebRTC, Opus, WASAPI), listed in `companion/scripts/gstreamer-plugins.txt`, and the DLLs they need. The app uses only that runtime, so it works without GStreamer installed and is not disturbed by one that is. CI builds the bundle with `companion/scripts/gstreamer-bundle.ps1`, installs the result and runs `cupstream-cli check` against it; [companion/README.md](../companion/README.md) has the details. One plugin, `d3d11` (the screen and window capture), is built from GStreamer's source with a patch (`companion/scripts/gstreamer-patches/`): Windows.Graphics.Capture then delivers frames every 8 ms rather than at its default of at most one per 16.7 ms rounded up to whole refreshes, which held a 165 Hz screen at about 55 frames a second and a 144 Hz one at 48 (Windows 11 24H2 and later; earlier versions keep the default).
 
 ## Low-quality version
 

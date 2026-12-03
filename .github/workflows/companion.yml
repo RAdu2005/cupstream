@@ -120,12 +120,14 @@ jobs:
     runs-on: windows-latest
     # Includes a release build of the app for the installer.
     timeout-minutes: 60
+    env:
+      GSTREAMER_VERSION: 1.28.8
     steps:
       - uses: actions/checkout@v7
       - name: GStreamer
         shell: pwsh
         run: |
-          $version = '1.28.8'
+          $version = $env:GSTREAMER_VERSION
           $url = "https://gstreamer.freedesktop.org/data/pkg/windows/$version/msvc/gstreamer-1.0-msvc-x86_64-$version.exe"
           Invoke-WebRequest $url -OutFile gstreamer.exe
           Start-Process gstreamer.exe -Wait -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/TYPE=full', '/DIR=C:\gstreamer'
@@ -149,10 +151,21 @@ jobs:
       - name: Encoders on this runner
         timeout-minutes: 5
         run: target/debug/cupstream-cli encoders
+      # Plugins the installer ships patched (scripts/gstreamer-patches): built
+      # only when the GStreamer version, a patch or the script changes.
+      - uses: actions/cache@v4
+        id: patched
+        with:
+          path: companion/gstreamer-patched
+          key: gstreamer-patched-${{ env.GSTREAMER_VERSION }}-${{ hashFiles('companion/scripts/gstreamer-patches/**', 'companion/scripts/gstreamer-patched-plugins.ps1') }}
+      - name: Patched GStreamer plugins
+        if: steps.patched.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: scripts/gstreamer-patched-plugins.ps1 -Version $env:GSTREAMER_VERSION -Out gstreamer-patched
       # The installer ships a trimmed GStreamer runtime (docs/desktop-app.md).
       - name: GStreamer bundle
         shell: pwsh
-        run: scripts/gstreamer-bundle.ps1 -GstRoot C:\gstreamer -Exe target\debug\cupstream-cli.exe -Out app\src-tauri\gstreamer
+        run: scripts/gstreamer-bundle.ps1 -GstRoot C:\gstreamer -Exe target\debug\cupstream-cli.exe -Out app\src-tauri\gstreamer -Patched gstreamer-patched
       - name: Installer
         working-directory: companion/app
         run: npx tauri build --bundles nsis --config src-tauri/gstreamer-bundle.conf.json
@@ -170,6 +183,9 @@ jobs:
           $env:Path = ($env:Path -split ';' | Where-Object { $_ -notmatch 'gstreamer' }) -join ';'
           & "$dir\cupstream-cli.exe" check
           if ($LASTEXITCODE -ne 0) { exit 1 }
+          if (-not (Select-String -Path "$dir\gstreamer-1.0\gstd3d11.dll" -Pattern 'MinUpdateInterval' -SimpleMatch -Quiet)) {
+            throw 'the installed d3d11 plugin is not the patched one'
+          }
           & "$dir\cupstream-cli.exe" encoders
       - uses: actions/upload-artifact@v4
         with:
