@@ -2,7 +2,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { createMemoryRouter, RouterProvider } from 'react-router';
 import { vi } from 'vitest';
-import type { Friends, LiveFriend } from '@/api/types.gen';
+import type { AllowedEntry, Friends, LiveFriend } from '@/api/types.gen';
 import { routes } from '@/routes';
 import { FakeWebSocket } from '@/test/fakeWebSocket';
 
@@ -31,7 +31,7 @@ const live: LiveFriend[] = [
   },
 ];
 
-function setup(at = '/nowhere?friends') {
+function setup(at = '/nowhere?friends', allowed: AllowedEntry[] = []) {
   const calls: string[] = [];
   const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
     const method = init?.method ?? 'GET';
@@ -55,13 +55,15 @@ function setup(at = '/nowhere?friends') {
       case 'GET /api/friends/blocked':
         return json(200, []);
       case 'GET /api/rooms/abc/allowed':
-        return json(200, []);
+        return json(200, allowed);
       case 'GET /api/friends/lookup?handle=eve':
         return json(200, { user: eve, relation: 'none' });
       case 'GET /api/friends/lookup?handle=zed':
         return json(404, { error: 'no user has this handle' });
       case 'PUT /api/rooms/abc/allowed/bob':
-        return json(200, { user: bob, canStream: false });
+        return json(200, { user: bob, canStream: init?.body === '{"canStream":true}' });
+      case 'DELETE /api/rooms/abc/allowed/bob':
+        return json(204);
       case 'POST /api/friends/requests/u3/accept':
         return json(200, { user: carol, relation: 'friends' });
       case 'POST /api/friends/requests':
@@ -84,13 +86,23 @@ function setup(at = '/nowhere?friends') {
 test('the friends panel lists friends, requests and suggestions, with their actions', async () => {
   const calls = setup();
 
-  // Bob is live in his room, and can be allowed into Alice's in one click.
+  // Bob is live in his room, and can be let into Alice's, or let stream there, in one click.
   const list = await screen.findByRole('list', { name: 'Friends' });
   const bobRow = await within(list).findByText('LIVE');
   expect(bobRow.parentElement).toHaveTextContent('in their room');
-  expect(within(list).getByRole('link')).toHaveAttribute('href', '/r/bbb');
-  fireEvent.click(await within(list).findByRole('button', { name: /Allow in your room/ }));
+  expect(within(list).getByRole('link', { name: 'Watch' })).toHaveAttribute('href', '/r/bbb');
+  const access = await within(list).findByRole('radiogroup', { name: 'Bob in your room' });
+  expect(within(access).getByRole('radio', { name: 'Off' })).toHaveAttribute('aria-checked', 'true');
+  fireEvent.click(within(access).getByRole('radio', { name: 'Room' }));
   await waitFor(() => expect(calls).toContain('PUT /api/rooms/abc/allowed/bob {"canStream":false}'));
+  await waitFor(() => expect(within(access).getByRole('radio', { name: 'Room' })).toBeEnabled());
+  fireEvent.click(within(access).getByRole('radio', { name: 'Co-stream' }));
+  await waitFor(() => expect(calls).toContain('PUT /api/rooms/abc/allowed/bob {"canStream":true}'));
+
+  // Unfriending and blocking are behind the menu.
+  expect(within(list).queryByRole('menuitem', { name: 'Unfriend' })).not.toBeInTheDocument();
+  fireEvent.click(within(list).getByRole('button', { name: 'More for Bob' }));
+  expect(within(list).getByRole('menuitem', { name: 'Block' })).toBeInTheDocument();
 
   // Carol's request, also counted in the navigation.
   expect(screen.getByRole('button', { name: 'Friends, 1 new request' })).toHaveAttribute('aria-expanded', 'true');
@@ -112,6 +124,14 @@ test('the friends panel lists friends, requests and suggestions, with their acti
   fireEvent.change(input, { target: { value: '@Eve' } });
   fireEvent.click(screen.getByRole('button', { name: 'Find' }));
   expect(await screen.findByRole('button', { name: 'Send request' })).toBeInTheDocument();
+});
+
+test('a friend on the allowed list can be taken off it', async () => {
+  const calls = setup('/nowhere?friends', [{ user: bob, canStream: true }]);
+  const access = await screen.findByRole('radiogroup', { name: 'Bob in your room' });
+  expect(within(access).getByRole('radio', { name: 'Co-stream' })).toHaveAttribute('aria-checked', 'true');
+  fireEvent.click(within(access).getByRole('radio', { name: 'Off' }));
+  await waitFor(() => expect(calls).toContain('DELETE /api/rooms/abc/allowed/bob'));
 });
 
 test('notifications appear anywhere and refresh the friends lists', async () => {
