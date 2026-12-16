@@ -237,6 +237,15 @@ impl Publisher {
         // encoder holding two frames, it also drops every frame beyond
         // two per hold: about 30 fps of a 60 fps capture.
         self.pipeline.set_latency(Some(gst::ClockTime::ZERO));
+        // The system clock, not the one the audio source offers. Left to
+        // itself the pipeline takes pipewiresrc's clock, which counts the
+        // samples of whatever drives the audio graph. Whenever an
+        // application starts or stops playing, the links into our virtual
+        // source change, the graph changes driver and that clock jumps or
+        // stalls; the stream's timing follows it and never recovers. After
+        // a few such changes viewers got a third of the audio, with gaps
+        // that kept growing.
+        self.pipeline.use_clock(Some(&gst::SystemClock::obtain()));
         // Off the async runtime, like stop: a sink that fails to start
         // cleans up inside this call.
         let pipeline = &self.pipeline;
